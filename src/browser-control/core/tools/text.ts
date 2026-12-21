@@ -65,6 +65,30 @@ function receiptOf(
   };
 }
 
+const LARGE_INSERT_THRESHOLD = 2500;
+const INSERT_CHUNK_SIZE = 2000;
+const INSERT_CHUNK_DELAY_MS = 25;
+
+/** Split text into chunks without cutting a UTF-16 surrogate pair in half. */
+export function splitTextChunks(text: string, maxChunkSize = INSERT_CHUNK_SIZE): string[] {
+  if (text.length <= maxChunkSize || maxChunkSize <= 0) return [text];
+  const chunks: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    let end = Math.min(i + maxChunkSize, text.length);
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        end -= 1;
+      }
+    }
+    if (end <= i) end = Math.min(i + maxChunkSize, text.length);
+    chunks.push(text.slice(i, end));
+    i = end;
+  }
+  return chunks;
+}
+
 /**
  * The read-back of a text value: equal is met; a difference is reported, not a failure. A field that cannot
  * be read (the submission navigated, or the field is gone) is not_checked: nothing was read, so nothing differs.
@@ -286,6 +310,8 @@ async function setText(
           ? 'The value was inserted; Enter was not sent.'
           : 'The value was inserted.',
   };
+  let preSubmitState: ProbeState | null = null;
+  let truncatedReadBack: { expected_chars: number; actual_chars: number } | null = null;
   const { evidence } = await withEvidence(ctx, target, args.expect, { masked }, () =>
     withKeyGuard(
       ctx,
@@ -309,13 +335,34 @@ async function setText(
               code: 'Delete',
               windowsVirtualKeyCode: 46,
             });
+          } else if (value.length > LARGE_INSERT_THRESHOLD) {
+            const chunks = splitTextChunks(value, INSERT_CHUNK_SIZE);
+            for (let idx = 0; idx < chunks.length; idx++) {
+              await cdp.send(undefined, 'Input.insertText', { text: chunks[idx] });
+              if (idx < chunks.length - 1) {
+                await new Promise(resolve => setTimeout(resolve, INSERT_CHUNK_DELAY_MS));
+              }
+            }
           } else {
             await cdp.send(undefined, 'Input.insertText', { text: value });
           }
         });
         if (dialog && args.submit) interrupted(ctx, dialog, 'the value was inserted; Enter was not sent.');
         if (dialog) return { dialog };
+        preSubmitState = await stateOf(ctx, target).catch(() => null);
         if (!args.submit) return {};
+        if (
+          preSubmitState &&
+          typeof preSubmitState.value === 'string' &&
+          value.length > 0 &&
+          preSubmitState.value.length < Math.floor(value.length * 0.95)
+        ) {
+          truncatedReadBack = {
+            expected_chars: value.length,
+            actual_chars: preSubmitState.value.length,
+          };
+          return {};
+        }
         await recheck(
           ctx,
           judgedOf(target, 'set', gate),
@@ -327,7 +374,27 @@ async function setText(
       },
     ),
   );
-  const state = await stateOf(ctx, target).catch(() => null);
+  if (truncatedReadBack) {
+    const tr = truncatedReadBack as { expected_chars: number; actual_chars: number };
+    const receipt = receiptOf('set', target, 'insert-text', {
+      postcondition: {
+        status: 'unmet',
+        detail: `truncated: expected_chars=${tr.expected_chars}, actual_chars=${tr.actual_chars}`,
+      },
+      effect: evidence.effect,
+      navigation: evidence.navigation,
+      newTab: evidence.newTab,
+    });
+    return withPageState(ctx, args.observe, {
+      receipt,
+      data: {
+        status: 'truncated',
+        expected_chars: tr.expected_chars,
+        actual_chars: tr.actual_chars,
+      },
+    });
+  }
+  const state = preSubmitState ?? (await stateOf(ctx, target).catch(() => null));
   const stillMasked = masked || (state ? sensitive(target, state) : false);
   const receipt = receiptOf('set', target, 'insert-text', {
     postcondition: postcondition(

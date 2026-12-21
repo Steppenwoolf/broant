@@ -15,16 +15,25 @@ export interface ManagedToolSession {
 }
 
 const DEFAULT_IDLE_TTL_MS = 60 * 1000; // 1 minute (auto-release sticky lock after inactivity)
+const DEFAULT_BINDING_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours (preserve session_id -> tab_id binding)
+
+export interface SessionTabBinding {
+  tabId: number;
+  label?: string;
+  lastUsedAt: number;
+}
 
 export class BridgeToolSessionManager {
   private sessions = new Map<string, ManagedToolSession>();
   private tabToSession = new Map<number, string>();
+  private sessionTabBindings = new Map<string, SessionTabBinding>();
   private gcTimer?: ReturnType<typeof setInterval>;
   private controller: Controller | null = null;
 
   constructor(
     private readonly idleTtlMs = DEFAULT_IDLE_TTL_MS,
     private readonly controllerProvider?: () => Promise<Controller>,
+    private readonly bindingTtlMs = DEFAULT_BINDING_TTL_MS,
   ) {
     if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
       chrome.tabs.onRemoved.addListener(tabId => {
@@ -82,15 +91,41 @@ export class BridgeToolSessionManager {
       const existing = this.sessions.get(sessionId)!;
       existing.session.setCapabilities(capabilities);
       existing.lastUsedAt = Date.now();
+      this.sessionTabBindings.set(sessionId, { tabId: existing.tabId, lastUsedAt: Date.now() });
       return existing;
     }
 
-    const tabId = await resolveTabId();
+    let tabId: number | undefined;
+    const bound = sessionId ? this.sessionTabBindings.get(sessionId) : undefined;
+    if (bound) {
+      if (Date.now() - bound.lastUsedAt <= this.bindingTtlMs) {
+        if (typeof chrome !== 'undefined' && chrome.tabs?.get) {
+          try {
+            await chrome.tabs.get(bound.tabId);
+          } catch {
+            this.sessionTabBindings.delete(sessionId!);
+            const err = new Error(`Pinned tab ${bound.tabId} for session ${sessionId} was closed`);
+            Object.assign(err, { code: 'PINNED_TAB_CLOSED' });
+            throw err;
+          }
+        }
+        tabId = bound.tabId;
+      } else {
+        this.sessionTabBindings.delete(sessionId!);
+      }
+    }
+
+    if (tabId === undefined) {
+      tabId = await resolveTabId();
+    }
     const existingSid = this.tabToSession.get(tabId);
     if (existingSid && this.sessions.has(existingSid)) {
       const existing = this.sessions.get(existingSid)!;
       existing.session.setCapabilities(capabilities);
       existing.lastUsedAt = Date.now();
+      if (sessionId) {
+        this.sessionTabBindings.set(sessionId, { tabId, lastUsedAt: Date.now() });
+      }
       return existing;
     }
 
@@ -122,6 +157,10 @@ export class BridgeToolSessionManager {
 
     this.sessions.set(session.id, managed);
     this.tabToSession.set(tabId, session.id);
+    this.sessionTabBindings.set(session.id, { tabId, lastUsedAt: Date.now() });
+    if (sessionId && sessionId !== session.id) {
+      this.sessionTabBindings.set(sessionId, { tabId, lastUsedAt: Date.now() });
+    }
 
     bridgeActivityStore.update({
       phase: 'held',
@@ -171,24 +210,45 @@ export class BridgeToolSessionManager {
     }
   }
 
+  getBinding(sessionId: string): SessionTabBinding | undefined {
+    return this.sessionTabBindings.get(sessionId);
+  }
+
   async closeAll(): Promise<boolean> {
     const res = await this.close();
+    this.sessionTabBindings.clear();
     bridgeActivityStore.reset();
     return res;
   }
 
-  async close(sessionId?: string): Promise<boolean> {
+  async close(sessionId?: string, preserveBinding = false): Promise<boolean> {
     if (!sessionId) {
       const all = Array.from(this.sessions.keys());
       if (!all.length) return false;
       let closedAny = false;
       for (const sid of all) {
-        if (await this.close(sid)) closedAny = true;
+        if (await this.close(sid, preserveBinding)) closedAny = true;
       }
       return closedAny;
     }
+    const bound = this.sessionTabBindings.get(sessionId);
+    if (!preserveBinding) {
+      this.sessionTabBindings.delete(sessionId);
+    }
     const entry = this.sessions.get(sessionId);
-    if (!entry) return false;
+    if (!entry) {
+      if (!preserveBinding && bound) {
+        if (typeof chrome !== 'undefined' && typeof chrome.scripting?.executeScript === 'function') {
+          void import('@src/extension/border')
+            .then(({ injectBorder }) => {
+              void injectBorder(bound.tabId, 'off').catch(() => undefined);
+            })
+            .catch(() => undefined);
+        }
+        return true;
+      }
+      return false;
+    }
     this.sessions.delete(sessionId);
     this.tabToSession.delete(entry.tabId);
     bridgeActivityStore.update({
@@ -197,8 +257,9 @@ export class BridgeToolSessionManager {
     });
 
     if (typeof chrome !== 'undefined' && typeof chrome.scripting?.executeScript === 'function') {
+      const borderState = preserveBinding ? 'pinned-idle' : 'off';
       void import('@src/extension/border').then(({ injectBorder }) => {
-        void injectBorder(entry.tabId, 'off').catch(() => undefined);
+        void injectBorder(entry.tabId, borderState).catch(() => undefined);
       }).catch(() => undefined);
     }
 
@@ -215,7 +276,17 @@ export class BridgeToolSessionManager {
     const now = Date.now();
     for (const [sid, entry] of this.sessions.entries()) {
       if (!entry.busy && now - entry.lastUsedAt > this.idleTtlMs) {
-        await this.close(sid);
+        await this.close(sid, true);
+      }
+    }
+    for (const [sid, binding] of this.sessionTabBindings.entries()) {
+      if (now - binding.lastUsedAt > this.bindingTtlMs) {
+        this.sessionTabBindings.delete(sid);
+        if (typeof chrome !== 'undefined' && typeof chrome.scripting?.executeScript === 'function') {
+          void import('@src/extension/border').then(({ injectBorder }) => {
+            void injectBorder(binding.tabId, 'off').catch(() => undefined);
+          }).catch(() => undefined);
+        }
       }
     }
   }

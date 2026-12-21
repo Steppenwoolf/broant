@@ -14,6 +14,11 @@ import json
 import argparse
 import asyncio
 from pathlib import Path
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 try:
     import websockets
 except ImportError:
@@ -102,6 +107,7 @@ def main():
     p_call.add_argument("--session-id", type=str, help="Reuse sticky session ID")
     p_call.add_argument("--args-json", type=str, default="{}", help="JSON string of tool args")
     p_call.add_argument("--args-file", type=str, help="Path to JSON file of tool args")
+    p_call.add_argument("--stdin", action="store_true", help="Read JSON tool args from UTF-8 stdin")
 
     args = parser.parse_args()
 
@@ -145,7 +151,9 @@ def main():
         print(json.dumps(res, indent=2, ensure_ascii=False))
 
     elif args.subcommand == "call":
-        if args.args_file:
+        if args.stdin:
+            tool_args = json.loads(sys.stdin.read())
+        elif args.args_file:
             tool_args = json.loads(Path(args.args_file).read_text(encoding="utf-8"))
         else:
             tool_args = json.loads(args.args_json)

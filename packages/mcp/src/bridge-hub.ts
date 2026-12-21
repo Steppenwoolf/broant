@@ -96,7 +96,19 @@ export class BridgeHub extends EventEmitter {
   }
 
   private async startAsLeader(): Promise<void> {
-    const server = http.createServer((_req, res) => {
+    const server = http.createServer((req, res) => {
+      if (req.method === 'GET' && (req.url === '/health' || req.url?.startsWith('/health?'))) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            role: 'leader',
+            extensionConnected: this.isExtensionReady(),
+            activeSessions: this.ownedSessions.size,
+          }),
+        );
+        return;
+      }
       res.writeHead(426, { 'Content-Type': 'text/plain' });
       res.end('Upgrade Required: WebSocket endpoint for Nanobrowser Agent Bridge');
     });
@@ -446,7 +458,8 @@ export class BridgeHub extends EventEmitter {
     },
   ): Promise<T> {
     if (!this.isExtensionReady()) {
-      const connected = await this.waitForExtension(this.config.connectGraceMs);
+      const graceMs = Math.max(this.config.connectGraceMs ?? 0, 3500);
+      const connected = await this.waitForExtension(graceMs);
       if (!connected) {
         throw new ExtensionDisconnectedError(this.config.port);
       }

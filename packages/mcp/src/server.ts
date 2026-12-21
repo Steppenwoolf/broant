@@ -249,14 +249,16 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
     'Interact with an element referenced by ref from the latest browser_observe output.',
     {
       session_id: z.string().optional().describe('Session ID (defaults to last active session)'),
+      tab_id: z.number().int().optional().describe('Target tab ID if no session_id is provided'),
       ref: z.string().min(1).describe('Element reference ID (e.g. e14) from browser_observe'),
       action: z.enum(['click', 'double_click', 'hover', 'press_enter']).default('click'),
     },
-    async ({ session_id, ref, action }) =>
+    async ({ session_id, tab_id, ref, action }) =>
       invokeDirectTool({
         tool: 'act',
         args: { ref, action },
         sessionId: session_id,
+        target: !session_id && tab_id !== undefined ? { mode: 'tab_id', tab_id } : undefined,
         wrapOutput: true,
       }),
   );
@@ -267,6 +269,7 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
     'Fill one input field by ref or batch-fill multiple form fields.',
     {
       session_id: z.string().optional().describe('Session ID (defaults to last active session)'),
+      tab_id: z.number().int().optional().describe('Target tab ID if no session_id is provided'),
       ref: z.string().optional().describe('Single input element ref'),
       value: z.string().optional().describe('Text value to enter'),
       fields: z
@@ -275,7 +278,7 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
         .describe('Optional batch fields for fill_form'),
       submit: z.boolean().default(false).describe('Press Enter after filling'),
     },
-    async ({ session_id, ref, value, fields, submit }) => {
+    async ({ session_id, tab_id, ref, value, fields, submit }) => {
       if (!fields?.length && (!ref || value === undefined)) {
         return {
           isError: true as const,
@@ -286,6 +289,7 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
         tool: 'fill',
         args: fields?.length ? { fields, submit } : { ref, value, submit },
         sessionId: session_id,
+        target: !session_id && tab_id !== undefined ? { mode: 'tab_id', tab_id } : undefined,
         wrapOutput: true,
       });
     },

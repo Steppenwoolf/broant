@@ -5,7 +5,7 @@
 import { settingsStorage } from '@src/store/settings';
 import type { RunStatus } from '@src/store/types';
 
-export type BorderState = 'on' | 'hidden' | 'off';
+export type BorderState = 'on' | 'hidden' | 'off' | 'pinned-idle';
 
 export interface BorderPorts {
   /** The conversation a tab belongs to, if any. */
@@ -198,7 +198,7 @@ export function setBorder(state: BorderState): Promise<void> | void {
       .hud-stop:active {
         transform: scale(0.95);
       }
-    </style><div class="glow"><div class="pulse"><div class="edge t"></div><div class="edge b"></div><div class="edge l"></div><div class="edge r"></div></div><div class="hud"><span class="hud-dot"></span><span>BroAnt &bull; Co-pilot Active</span><button type="button" class="hud-stop" id="hud-stop-btn">Stop</button></div></div>`;
+    </style><div class="glow"><div class="pulse"><div class="edge t"></div><div class="edge b"></div><div class="edge l"></div><div class="edge r"></div></div><div class="hud"><span class="hud-dot"></span><span class="hud-label">BroAnt &bull; Active</span><button type="button" class="hud-stop" id="hud-stop-btn">Stop</button></div></div>`;
     document.documentElement.appendChild(host);
     const stopBtn = root.querySelector('#hud-stop-btn');
     if (stopBtn) {
@@ -224,8 +224,18 @@ export function setBorder(state: BorderState): Promise<void> | void {
     g[KEY] = b;
   }
   const glow = b.glow;
+  const pulse = glow.querySelector('.pulse') as HTMLElement | null;
+  const label = glow.querySelector('.hud-label') as HTMLElement | null;
   if (state === 'on') {
+    if (pulse) pulse.style.opacity = '1';
+    if (label) label.textContent = '\uD83D\uDC1C BroAnt Active';
     glow.style.opacity = '1';
+    return;
+  }
+  if (state === 'pinned-idle') {
+    if (pulse) pulse.style.opacity = '0.25';
+    if (label) label.textContent = '\uD83D\uDCCC Pinned by Agent';
+    glow.style.opacity = '0.75';
     return;
   }
   if (glow.style.opacity === '0') return;
