@@ -25,7 +25,9 @@ export const BUILTIN_BRIDGE_SKILLS: Shortcut[] = [
         { css: 'rich-textarea [contenteditable=true], textarea' },
       ],
       response_containers: [
-        { css: "[data-message-author-role='assistant'], message-content, main article, [role='article']" },
+        {
+          css: "[data-message-author-role='assistant'], message-content, .ds-markdown, main article, [role='article']",
+        },
       ],
     },
     waitPolicy: {
@@ -393,13 +395,22 @@ export async function executeBridgeShortcut(
   let matchedContainers: number | undefined;
 
   if (responseCss) {
-    const extracted = await chromeScopedExtract(tabId, {
+    let extracted = await chromeScopedExtract(tabId, {
       selector: responseCss,
       tail_items: args.tail_items ?? 1,
       max_chars: args.max_chars ?? 20_000,
       position: 'bottom',
       include_full_urls: includeFullUrls,
     });
+    if (extracted.matched_count === 0) {
+      extracted = await chromeScopedExtract(tabId, {
+        selector: "main, [role='main'], body",
+        tail_items: 1,
+        max_chars: args.max_chars ?? 20_000,
+        position: 'bottom',
+        include_full_urls: includeFullUrls,
+      });
+    }
     matchedContainers = extracted.matched_count;
     output = extracted.content;
   }

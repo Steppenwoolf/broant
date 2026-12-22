@@ -41,12 +41,12 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
   it('does NOT fire premature done during a 35s reasoning pause while Stop button is visible', async () => {
     let now = 0;
     const samples: DomProbeSample[] = [
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
     ];
     let idx = 0;
     const res = await runWaitIdle(
@@ -78,7 +78,7 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
           childCount: tick === 1 ? 2 : 3,
           hash: tick === 1 ? 'h1' : 'h2',
           busyReasons: tick === 1 ? ['button:Stop'] : [],
-          sentinelMatched: tick >= 2,
+          sentinelCount: tick >= 2 ? 2 : 1,
           textMatched: false,
           textGoneMatched: false,
         };
@@ -95,6 +95,44 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
     expect(res.elapsed_ms).toBe(7_000);
   });
 
+  it('ignores sentinel occurrences already present in the sent prompt when require_change is true', async () => {
+    let now = 0;
+    let tick = 0;
+    const res = await runWaitIdle(
+      1,
+      {
+        mode: 'idle',
+        until_text: 'DEEPSEEK_OK',
+        require_change: true,
+        poll_interval_ms: 5_000,
+        stability_ms: 10_000,
+        timeout_ms: 30_000,
+      },
+      async () => {
+        tick++;
+        return {
+          url: 'https://chat.deepseek.com/',
+          textLen: tick === 1 ? 300 : 420,
+          childCount: tick === 1 ? 3 : 4,
+          hash: tick === 1 ? 'h1' : 'h2',
+          busyReasons: [],
+          sentinelCount: tick >= 2 ? 2 : 1,
+          textMatched: false,
+          textGoneMatched: false,
+        };
+      },
+      undefined,
+      () => now,
+      async ms => {
+        now += ms;
+      },
+    );
+    expect(res.status).toBe('done');
+    expect(res.reason).toBe('sentinel_matched');
+    expect(res.ticks).toBe(2);
+    expect(res.elapsed_ms).toBe(5_000);
+  });
+
   it('exits on Gate C quiescence only after stability_ms with no busy signal', async () => {
     let now = 0;
     let tick = 0;
@@ -109,7 +147,7 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
           childCount: tick <= 2 ? tick : 2,
           hash: tick <= 2 ? `h${tick}` : 'h-final',
           busyReasons: [],
-          sentinelMatched: false,
+          sentinelCount: 0,
           textMatched: false,
           textGoneMatched: false,
         };
@@ -144,7 +182,7 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
         childCount: 4,
         hash: 'same',
         busyReasons: [],
-        sentinelMatched: false,
+        sentinelCount: 0,
         textMatched: false,
         textGoneMatched: false,
       }),

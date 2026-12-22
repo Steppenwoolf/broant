@@ -30,7 +30,7 @@ export interface DomProbeSample {
   childCount: number;
   hash: string;
   busyReasons: string[];
-  sentinelMatched: boolean;
+  sentinelCount: number;
   textMatched: boolean;
   textGoneMatched: boolean;
 }
@@ -176,13 +176,22 @@ export function pageDomProbe(params: {
     }
   }
 
+  let sentinelCount = 0;
+  if (params.untilText) {
+    let idx = 0;
+    while ((idx = fullText.indexOf(params.untilText, idx)) !== -1) {
+      sentinelCount++;
+      idx += params.untilText.length;
+    }
+  }
+
   return {
     url: location.href,
     textLen: len,
     childCount,
     hash,
     busyReasons,
-    sentinelMatched: Boolean(params.untilText && fullText.includes(params.untilText)),
+    sentinelCount,
     textMatched: Boolean(params.text && fullText.includes(params.text)),
     textGoneMatched: Boolean(params.textGone && !fullText.includes(params.textGone)),
   };
@@ -219,6 +228,7 @@ export async function runWaitIdle(
   let initialHash: string | null = null;
   let initialLen: number | null = null;
   let initialChildren: number | null = null;
+  let initialSentinelCount = 0;
   let lastHash = '';
   let lastLen = 0;
   let lastChildren = 0;
@@ -263,6 +273,7 @@ export async function runWaitIdle(
       initialHash = sample.hash;
       initialLen = sample.textLen;
       initialChildren = sample.childCount;
+      initialSentinelCount = sample.sentinelCount;
       lastHash = sample.hash;
       lastLen = sample.textLen;
       lastChildren = sample.childCount;
@@ -316,8 +327,11 @@ export async function runWaitIdle(
       };
     }
 
-    // Gate B: Positive sentinel fast-path exit
-    if (args.until_text && sample.sentinelMatched && !isBusy) {
+    // Gate B: Positive sentinel fast-path exit (ignore occurrences already present in prompt)
+    const newSentinel = opts.requireChange
+      ? sample.sentinelCount > initialSentinelCount
+      : sample.sentinelCount > 0;
+    if (args.until_text && newSentinel && !isBusy) {
       return {
         status: 'done',
         reason: 'sentinel_matched',
