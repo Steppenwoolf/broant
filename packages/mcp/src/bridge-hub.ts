@@ -25,6 +25,19 @@ interface PendingRelay {
   timer: ReturnType<typeof setTimeout>;
 }
 
+export interface WorkspaceTabFingerprint {
+  origin: string;
+  pathPrefix: string;
+  titleHint: string;
+}
+
+export interface WorkspaceLease {
+  primaryTabId: number;
+  memberTabIds: Set<number>;
+  fingerprints: Map<number, WorkspaceTabFingerprint>;
+  updatedAt: number;
+}
+
 export class ExtensionDisconnectedError extends Error {
   readonly code = 'EXTENSION_DISCONNECTED';
   constructor(port: number) {
@@ -52,6 +65,7 @@ export class BridgeHub extends EventEmitter {
   private pendingLocal = new Map<string, PendingCall>();
   private ownedSessions = new Set<string>();
   private lastSessionId: string | null = null;
+  private workspaceLease: WorkspaceLease | null = null;
   private shuttingDown = false;
 
   constructor(private readonly config: BridgeConfig) {
@@ -64,6 +78,59 @@ export class BridgeHub extends EventEmitter {
 
   get defaultSessionId(): string | null {
     return this.lastSessionId;
+  }
+
+  get workspace(): WorkspaceLease | null {
+    return this.workspaceLease;
+  }
+
+  bindWorkspaceTab(tabId: number, meta?: { url?: string; title?: string }): WorkspaceLease {
+    const now = Date.now();
+    const fp = this.buildFingerprint(meta?.url, meta?.title);
+    if (!this.workspaceLease) {
+      this.workspaceLease = {
+        primaryTabId: tabId,
+        memberTabIds: new Set([tabId]),
+        fingerprints: fp ? new Map([[tabId, fp]]) : new Map(),
+        updatedAt: now,
+      };
+    } else {
+      this.workspaceLease.primaryTabId = tabId;
+      this.workspaceLease.memberTabIds.add(tabId);
+      if (fp) this.workspaceLease.fingerprints.set(tabId, fp);
+      this.workspaceLease.updatedAt = now;
+    }
+    return this.workspaceLease;
+  }
+
+  addWorkspaceMemberTab(tabId: number, meta?: { url?: string; title?: string }): void {
+    if (!this.workspaceLease) return;
+    this.workspaceLease.memberTabIds.add(tabId);
+    const fp = this.buildFingerprint(meta?.url, meta?.title);
+    if (fp) this.workspaceLease.fingerprints.set(tabId, fp);
+    this.workspaceLease.updatedAt = Date.now();
+  }
+
+  clearWorkspace(): void {
+    this.workspaceLease = null;
+  }
+
+  private buildFingerprint(url?: string, title?: string): WorkspaceTabFingerprint | null {
+    if (!url && !title) return null;
+    try {
+      const u = new URL(url ?? 'about:blank');
+      return {
+        origin: u.origin,
+        pathPrefix: u.pathname.slice(0, 64),
+        titleHint: (title ?? '').slice(0, 80),
+      };
+    } catch {
+      return {
+        origin: '',
+        pathPrefix: '',
+        titleHint: (title ?? '').slice(0, 80),
+      };
+    }
   }
 
   rememberSession(sessionId?: string): void {
@@ -291,9 +358,10 @@ export class BridgeHub extends EventEmitter {
       }
 
       if (env.expect_terminal !== 'none') {
+        const relayTimeoutMs = Math.min(450_000, Math.max(10_000, env.timeout_ms ?? 300_000));
         const timer = setTimeout(() => {
           this.pendingRelay.delete(env.correlation_id);
-        }, 300_000);
+        }, relayTimeoutMs);
         timer.unref();
         this.pendingRelay.set(env.correlation_id, {
           ws,
@@ -520,6 +588,7 @@ export class BridgeHub extends EventEmitter {
           __relay: true,
           correlation_id: correlationId,
           expect_terminal: expectTerminal,
+          timeout_ms: timeout + 5_000,
           payload,
         };
         this.safeSend(this.relayUpstreamWs, envelope);

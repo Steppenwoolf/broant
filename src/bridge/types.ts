@@ -109,6 +109,24 @@ export type BridgeInboundMessage =
       query?: string;
       domain?: string;
       limit?: number;
+      include_full_urls?: boolean;
+      tab_ids?: number[];
+    }
+  | {
+      type: 'list_shortcuts';
+      auth_token?: string;
+      request_id: string;
+      domain?: string;
+    }
+  | {
+      type: 'run_shortcut';
+      auth_token?: string;
+      request_id: string;
+      shortcut_id: string;
+      tab_id?: number;
+      session_id?: string;
+      args?: Record<string, unknown>;
+      timeout_ms?: number;
     }
   | CallToolRequest
   | CloseToolSessionRequest;
@@ -153,6 +171,6 @@ export type BridgeOutboundMessage =
       type: 'status_result';
       request_id: string;
       active_tasks: string[];
-      open_tabs: Array<{ id: number; url: string; title: string; active: boolean }>;
+      open_tabs: Array<{ id: number; url: string; url_full_len?: number; title: string; active: boolean }>;
     }
   | ToolResultResponse;

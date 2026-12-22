@@ -1,6 +1,12 @@
 import type { BridgeClient } from './client';
 import type { BridgeInboundMessage, CallToolRequest, CloseToolSessionRequest } from './types';
 import { BridgeToolSessionManager } from './tool-sessions';
+import { compactUrl, compactUrlsInText } from './url-compact';
+import { chromeProbeDom, runWaitIdle } from './wait-idle';
+import type { WaitIdleArgs } from './wait-idle';
+import { chromeScopedExtract } from './scoped-read';
+import { executeBridgeShortcut, findBridgeShortcut, listBridgeShortcuts } from './shortcut-runner';
+import type { RunBridgeShortcutArgs } from './shortcut-runner';
 import type { RunManager, PanelConnection } from '@src/extension/run-manager';
 import type { PanelEvent } from '@src/ui/protocol';
 
@@ -169,6 +175,10 @@ export class BridgeDispatcher {
           }
         } else {
           tabs = await chrome.tabs.query({});
+          if (msg.tab_ids?.length) {
+            const allowedIds = new Set(msg.tab_ids);
+            tabs = tabs.filter(t => t.id !== undefined && allowedIds.has(t.id));
+          }
           if (msg.domain) {
             const domainLower = msg.domain.toLowerCase();
             tabs = tabs.filter(t => {
@@ -196,17 +206,107 @@ export class BridgeDispatcher {
           }
         }
       }
+      const includeFullUrls = Boolean(msg.include_full_urls);
       this.client.send({
         type: 'status_result',
         request_id: msg.request_id,
         active_tasks: Array.from(this.activeTasks.keys()),
-        open_tabs: tabs.map(t => ({
-          id: t.id ?? -1,
-          url: t.url ?? '',
-          title: t.title ?? '',
-          active: t.active ?? false,
-        })),
+        open_tabs: tabs.map(t => {
+          const rawUrl = t.url ?? '';
+          const url = includeFullUrls ? rawUrl : compactUrl(rawUrl, 160);
+          return {
+            id: t.id ?? -1,
+            url,
+            ...(url.length < rawUrl.length ? { url_full_len: rawUrl.length } : {}),
+            title: t.title ?? '',
+            active: t.active ?? false,
+          };
+        }),
       });
+      return;
+    }
+
+    if (msg.type === 'list_shortcuts') {
+      const shortcuts = await listBridgeShortcuts(msg.domain);
+      this.client.send({
+        type: 'tool_result',
+        request_id: msg.request_id,
+        session_id: '',
+        tab_id: -1,
+        ok: true,
+        data: { shortcuts },
+        duration_ms: 0,
+      });
+      return;
+    }
+
+    if (msg.type === 'run_shortcut') {
+      const startTime = Date.now();
+      const abortController = new AbortController();
+      const timeoutMs = Math.min(430_000, Math.max(5_000, msg.timeout_ms ?? 180_000));
+      const timer = setTimeout(() => abortController.abort(), timeoutMs);
+      try {
+        const shortcut = await findBridgeShortcut(msg.shortcut_id);
+        if (!shortcut) {
+          clearTimeout(timer);
+          this.client.send({
+            type: 'tool_result',
+            request_id: msg.request_id,
+            session_id: msg.session_id ?? '',
+            tab_id: msg.tab_id ?? -1,
+            ok: false,
+            error: {
+              code: 'SHORTCUT_NOT_FOUND',
+              message: `Shortcut "${msg.shortcut_id}" was not found`,
+            },
+            duration_ms: Date.now() - startTime,
+          });
+          return;
+        }
+        const targetTabId = await this.resolveTargetTab(
+          msg.tab_id
+            ? { mode: 'tab_id', tab_id: msg.tab_id }
+            : msg.session_id
+              ? { mode: 'tab_id', tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId }
+              : undefined,
+        );
+        const res = await executeBridgeShortcut(
+          targetTabId,
+          shortcut,
+          (msg.args ?? {}) as RunBridgeShortcutArgs,
+          abortController.signal,
+        );
+        clearTimeout(timer);
+        this.client.send({
+          type: 'tool_result',
+          request_id: msg.request_id,
+          session_id: msg.session_id ?? '',
+          tab_id: targetTabId,
+          ok: res.ok,
+          data: res,
+          error: !res.ok
+            ? {
+                code: 'SHORTCUT_FAILED',
+                message: res.error ?? 'Shortcut execution failed',
+              }
+            : undefined,
+          duration_ms: Date.now() - startTime,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.client.send({
+          type: 'tool_result',
+          request_id: msg.request_id,
+          session_id: msg.session_id ?? '',
+          tab_id: msg.tab_id ?? -1,
+          ok: false,
+          error: {
+            code: 'SHORTCUT_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          },
+          duration_ms: Date.now() - startTime,
+        });
+      }
       return;
     }
 
@@ -307,6 +407,72 @@ export class BridgeDispatcher {
           code: 'URL_NOT_ALLOWED',
         });
       }
+
+      // Fast path: extension-local pause-safe 3-Gate wait_idle (no CDP lock needed)
+      if (
+        resolvedTool === 'wait' &&
+        (resolvedArgs.mode !== undefined ||
+          resolvedArgs.until_text !== undefined ||
+          resolvedArgs.poll_interval_ms !== undefined ||
+          resolvedArgs.stability_ms !== undefined ||
+          resolvedArgs.scope_selector !== undefined)
+      ) {
+        const targetTabId = await this.resolveTargetTab(msg.target ?? (msg.session_id ? { tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId } : undefined));
+        currentTabId = targetTabId;
+        const waitArgs = resolvedArgs as WaitIdleArgs;
+        const waitResult = await runWaitIdle(
+          targetTabId,
+          waitArgs,
+          chromeProbeDom,
+          abortController.signal,
+        );
+        clearTimeout(timer);
+        this.client.send({
+          type: 'tool_result',
+          request_id: msg.request_id,
+          session_id: currentSessionId,
+          tab_id: currentTabId,
+          ok: true,
+          data: waitResult,
+          duration_ms: Date.now() - startTime,
+        });
+        return;
+      }
+
+      // Fast path: universal scoped DOM read (selector + tail_items, shadow-DOM aware)
+      if (resolvedTool === 'read' && typeof resolvedArgs.selector === 'string' && resolvedArgs.selector.trim()) {
+        const targetTabId = await this.resolveTargetTab(msg.target ?? (msg.session_id ? { tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId } : undefined));
+        currentTabId = targetTabId;
+        const includeFullUrls = Boolean(resolvedArgs.include_full_urls);
+        const scoped = await chromeScopedExtract(targetTabId, {
+          selector: resolvedArgs.selector.trim(),
+          tail_items: typeof resolvedArgs.tail_items === 'number' ? resolvedArgs.tail_items : 0,
+          max_chars: typeof resolvedArgs.maxChars === 'number' ? resolvedArgs.maxChars : 20_000,
+          offset: typeof resolvedArgs.offset === 'number' ? resolvedArgs.offset : 0,
+          position: (resolvedArgs.position as 'top' | 'bottom' | 'viewport' | undefined) ?? 'bottom',
+        });
+        const content = includeFullUrls ? scoped.content : compactUrlsInText(scoped.content, 160);
+        clearTimeout(timer);
+        this.client.send({
+          type: 'tool_result',
+          request_id: msg.request_id,
+          session_id: currentSessionId,
+          tab_id: currentTabId,
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              ...scoped,
+              content,
+            },
+          },
+          duration_ms: Date.now() - startTime,
+        });
+        return;
+      }
+      delete resolvedArgs.include_full_urls;
+      delete resolvedArgs.selector;
+      delete resolvedArgs.tail_items;
 
       const managed = await this.toolSessions.acquire(msg.session_id, () =>
         this.resolveTargetTab(msg.target),

@@ -19,6 +19,25 @@ export type RecipeStep =
   | { type: 'act'; action: 'copy_result' | 'save_file' | 'fill_focused'; fromVar: string; filename?: string }
   | { type: 'mcp_notify'; event: string; fromVar: string };
 
+export interface LocatorSpec {
+  role?: string;
+  /** Case-insensitive regex pattern matched against accessible name / aria-label / placeholder / text. */
+  name?: string;
+  /** Exact attribute matches (e.g. { "contenteditable": "true" }). */
+  attr?: Record<string, string>;
+  /** Last-resort CSS selector fallback. */
+  css?: string;
+}
+
+export interface WaitPolicy {
+  pollMs?: number;
+  stabilityMs?: number;
+  maxWaitMs?: number;
+  minInitialGraceMs?: number;
+  requireNotBusy?: boolean;
+  sentinelOptional?: boolean;
+}
+
 export interface Shortcut {
   /** Lowercase letters, digits and hyphens, as Agent Skills names are; the launcher shows `/name`. */
   name: string;
@@ -31,6 +50,12 @@ export interface Shortcut {
   kind?: 'prompt' | 'recipe';
   zeroTool?: boolean;
   steps?: RecipeStep[];
+  /** Optional hostnames/domains this skill matches (e.g. ["google.com", "claude.ai"]). */
+  domains?: string[];
+  /** Semantic locator fallbacks (ARIA/role first, attr second, CSS fallback last). */
+  locators?: Record<string, LocatorSpec[]>;
+  /** Declarative pause-safe wait policy used by browser_run_shortcut / wait_idle. */
+  waitPolicy?: WaitPolicy;
 }
 
 export const BUILTIN_RECIPES: Shortcut[] = [
@@ -166,6 +191,9 @@ export function toSkillMd(s: Shortcut): string {
   if (s.kind) meta.push(`    kind: ${s.kind}`);
   if (s.zeroTool) meta.push(`    zero-tool: true`);
   if (s.steps?.length) meta.push(`    steps-json: ${scalar(JSON.stringify(s.steps))}`);
+  if (s.domains?.length) meta.push(`    domains-json: ${scalar(JSON.stringify(s.domains))}`);
+  if (s.locators && Object.keys(s.locators).length) meta.push(`    locators-json: ${scalar(JSON.stringify(s.locators))}`);
+  if (s.waitPolicy && Object.keys(s.waitPolicy).length) meta.push(`    wait-policy-json: ${scalar(JSON.stringify(s.waitPolicy))}`);
   if (meta.length) lines.push('metadata:', '  nanobrowser:', ...meta);
   lines.push('---', s.text.replace(/\s+$/, ''), '');
   return lines.join('\n');
@@ -235,6 +263,42 @@ export function parseSkillMd(text: string): Shortcut | null {
       // ignore invalid recipe steps JSON
     }
   }
+  let domains: string[] | undefined;
+  const domainsRaw = str(nb['domains-json']);
+  if (domainsRaw) {
+    try {
+      const parsed = JSON.parse(domainsRaw);
+      if (Array.isArray(parsed) && parsed.every(d => typeof d === 'string' && d.trim().length > 0)) {
+        domains = parsed.map(d => d.trim());
+      }
+    } catch {
+      // ignore invalid domains JSON
+    }
+  }
+  let locators: Record<string, LocatorSpec[]> | undefined;
+  const locatorsRaw = str(nb['locators-json']);
+  if (locatorsRaw) {
+    try {
+      const parsed = JSON.parse(locatorsRaw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        locators = parsed as Record<string, LocatorSpec[]>;
+      }
+    } catch {
+      // ignore invalid locators JSON
+    }
+  }
+  let waitPolicy: WaitPolicy | undefined;
+  const waitPolicyRaw = str(nb['wait-policy-json']);
+  if (waitPolicyRaw) {
+    try {
+      const parsed = JSON.parse(waitPolicyRaw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        waitPolicy = parsed as WaitPolicy;
+      }
+    } catch {
+      // ignore invalid waitPolicy JSON
+    }
+  }
   return {
     name,
     description: str(yaml.description) ?? '',
@@ -245,6 +309,9 @@ export function parseSkillMd(text: string): Shortcut | null {
     ...(kind === 'prompt' || kind === 'recipe' ? { kind } : {}),
     ...(zeroTool ? { zeroTool: true } : {}),
     ...(steps ? { steps } : {}),
+    ...(domains?.length ? { domains } : {}),
+    ...(locators ? { locators } : {}),
+    ...(waitPolicy ? { waitPolicy } : {}),
   };
 }
 
