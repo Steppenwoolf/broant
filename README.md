@@ -46,7 +46,7 @@ Unlike headless tools (Playwright/Puppeteer) that launch empty profiles and trig
   - `browser_run_agent_task`: Delegate complex, multi-step autonomous browsing tasks.
 - **Resource `browser://tabs`**: Instant list of open tabs and debugging sessions without burning LLM tool turns.
 
-### 2. BroAnt v2: Workspace Isolation, Pause-Safe Wait & Shortcuts
+### 2. BroAnt v1.0.0: Workspace Isolation, Pause-Safe Wait & Shortcuts
 - **Explicit `WorkspaceLease`**: Bind the exact tab an agent owns via `browser_bind_workspace({ tab_id })` so you can freely browse in other tabs while the agent stays scoped to its workspace.
 - **Pause-Safe `browser_wait`**: Built for long-running web tasks and reasoning models that pause mid-output. Uses a zero-reflow `pageDomProbe` (`textContent` + `childElementCount` + tail-16KB FNV-1a hash), tracks `everSawBusy` and `initial_change_timeout_ms` (`45s`), and compares `sentinelCount > initialSentinelCount` to avoid self-matching tokens inside the sent prompt.
 - **URL & Title Compaction**: `compactUrl(url, 160)` and `compactTitle(title, 140)` run **before** `bottom` slicing in `observe` and `scoped-read`, dramatically cutting token overhead on pages with huge tracking/query URLs. Pass `include_full_urls: true` when raw URLs are needed.

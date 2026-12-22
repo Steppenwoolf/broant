@@ -56,7 +56,7 @@ function formatBridgeError(err: unknown, port: number) {
 export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
   const server = new McpServer({
     name: 'broant-mcp',
-    version: '0.1.0',
+    version: '1.0.0',
   });
 
   async function invokeDirectTool(params: {
