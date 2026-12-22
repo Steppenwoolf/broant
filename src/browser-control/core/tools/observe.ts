@@ -17,6 +17,7 @@ import { blankBoxes, drawLabels, presentedBoxes } from './labels';
 import { compactOps, diffLines, renderDiff } from '../perception/diff';
 import type { FrameRecord } from '../ports';
 import { rememberSecret } from '../redact';
+import { compactUrlsInText } from '@src/bridge/url-compact';
 import { quote } from '../text';
 
 /** A capture is reused by read-only helpers only right after it, with no action in between. */
@@ -221,7 +222,9 @@ export async function read(
     if (!node) throw new LayerError('NODE_DETACHED', `Ref ${args.ref} is no longer in the page`);
     roots = [node];
   }
-  const content = renderContent(roots, args.format ?? 'markdown');
+  const rawContent = renderContent(roots, args.format ?? 'markdown');
+  const includeFullUrls = Boolean((args as { include_full_urls?: boolean }).include_full_urls);
+  const content = includeFullUrls ? rawContent : compactUrlsInText(rawContent, 160);
   const maxChars = args.maxChars ?? 20_000;
   let text = '';
   let offset = args.offset ?? 0;

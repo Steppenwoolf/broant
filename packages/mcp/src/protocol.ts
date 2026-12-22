@@ -58,6 +58,7 @@ export interface BridgeStatusResult {
   open_tabs?: Array<{
     id: number;
     url: string;
+    url_full_len?: number;
     title: string;
     active: boolean;
   }>;
@@ -98,6 +99,7 @@ export interface RelayEnvelope {
   __relay: true;
   correlation_id: string;
   expect_terminal: 'tool_result' | 'task_result' | 'status_result' | 'session_closed' | 'none';
+  timeout_ms?: number;
   payload: Record<string, unknown>;
 }
 

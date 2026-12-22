@@ -19,6 +19,66 @@ export type RecipeStep =
   | { type: 'act'; action: 'copy_result' | 'save_file' | 'fill_focused'; fromVar: string; filename?: string }
   | { type: 'mcp_notify'; event: string; fromVar: string };
 
+export interface LocatorSpec {
+  role?: string;
+  /** Case-insensitive regex pattern matched against accessible name / aria-label / placeholder / text. */
+  name?: string;
+  /** Exact attribute matches (e.g. { "contenteditable": "true" }). */
+  attr?: Record<string, string>;
+  /** Last-resort CSS selector fallback. */
+  css?: string;
+}
+
+/** Basic ReDoS guard: reject nested quantifiers and overly long patterns. */
+const UNSAFE_REGEX_RE = /(\*|\+|\{[^}]+\})\s*\)(\*|\+|\{)/;
+
+function isValidLocatorSpec(spec: unknown): spec is LocatorSpec {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return false;
+  const s = spec as Record<string, unknown>;
+  if (s.role !== undefined && (typeof s.role !== 'string' || s.role.length > 64)) return false;
+  if (s.name !== undefined) {
+    if (typeof s.name !== 'string' || s.name.length > 120 || UNSAFE_REGEX_RE.test(s.name)) return false;
+  }
+  if (s.css !== undefined && (typeof s.css !== 'string' || s.css.length > 240)) return false;
+  if (s.attr !== undefined) {
+    if (!s.attr || typeof s.attr !== 'object' || Array.isArray(s.attr)) return false;
+    for (const [k, v] of Object.entries(s.attr as Record<string, unknown>)) {
+      if (typeof k !== 'string' || typeof v !== 'string' || k.length > 64 || v.length > 120) return false;
+    }
+  }
+  return Boolean(s.role || s.name || s.attr || s.css);
+}
+
+function sanitizeWaitPolicy(raw: unknown): WaitPolicy | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const p = raw as Record<string, unknown>;
+  const clampNum = (v: unknown, min: number, max: number): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : undefined;
+  return {
+    ...(clampNum(p.pollMs, 5_000, 30_000) !== undefined ? { pollMs: clampNum(p.pollMs, 5_000, 30_000) } : {}),
+    ...(clampNum(p.stabilityMs, 5_000, 120_000) !== undefined
+      ? { stabilityMs: clampNum(p.stabilityMs, 5_000, 120_000) }
+      : {}),
+    ...(clampNum(p.maxWaitMs, 5_000, 420_000) !== undefined
+      ? { maxWaitMs: clampNum(p.maxWaitMs, 5_000, 420_000) }
+      : {}),
+    ...(clampNum(p.minInitialGraceMs, 0, 30_000) !== undefined
+      ? { minInitialGraceMs: clampNum(p.minInitialGraceMs, 0, 30_000) }
+      : {}),
+    ...(typeof p.requireNotBusy === 'boolean' ? { requireNotBusy: p.requireNotBusy } : {}),
+    ...(typeof p.sentinelOptional === 'boolean' ? { sentinelOptional: p.sentinelOptional } : {}),
+  };
+}
+
+export interface WaitPolicy {
+  pollMs?: number;
+  stabilityMs?: number;
+  maxWaitMs?: number;
+  minInitialGraceMs?: number;
+  requireNotBusy?: boolean;
+  sentinelOptional?: boolean;
+}
+
 export interface Shortcut {
   /** Lowercase letters, digits and hyphens, as Agent Skills names are; the launcher shows `/name`. */
   name: string;
@@ -31,6 +91,12 @@ export interface Shortcut {
   kind?: 'prompt' | 'recipe';
   zeroTool?: boolean;
   steps?: RecipeStep[];
+  /** Optional hostnames/domains this skill matches (e.g. ["google.com", "claude.ai"]). */
+  domains?: string[];
+  /** Semantic locator fallbacks (ARIA/role first, attr second, CSS fallback last). */
+  locators?: Record<string, LocatorSpec[]>;
+  /** Declarative pause-safe wait policy used by browser_run_shortcut / wait_idle. */
+  waitPolicy?: WaitPolicy;
 }
 
 export const BUILTIN_RECIPES: Shortcut[] = [
@@ -166,6 +232,9 @@ export function toSkillMd(s: Shortcut): string {
   if (s.kind) meta.push(`    kind: ${s.kind}`);
   if (s.zeroTool) meta.push(`    zero-tool: true`);
   if (s.steps?.length) meta.push(`    steps-json: ${scalar(JSON.stringify(s.steps))}`);
+  if (s.domains?.length) meta.push(`    domains-json: ${scalar(JSON.stringify(s.domains))}`);
+  if (s.locators && Object.keys(s.locators).length) meta.push(`    locators-json: ${scalar(JSON.stringify(s.locators))}`);
+  if (s.waitPolicy && Object.keys(s.waitPolicy).length) meta.push(`    wait-policy-json: ${scalar(JSON.stringify(s.waitPolicy))}`);
   if (meta.length) lines.push('metadata:', '  nanobrowser:', ...meta);
   lines.push('---', s.text.replace(/\s+$/, ''), '');
   return lines.join('\n');
@@ -235,6 +304,46 @@ export function parseSkillMd(text: string): Shortcut | null {
       // ignore invalid recipe steps JSON
     }
   }
+  let domains: string[] | undefined;
+  const domainsRaw = str(nb['domains-json']);
+  if (domainsRaw) {
+    try {
+      const parsed = JSON.parse(domainsRaw);
+      if (Array.isArray(parsed) && parsed.every(d => typeof d === 'string' && d.trim().length > 0)) {
+        domains = parsed.map(d => d.trim());
+      }
+    } catch {
+      // ignore invalid domains JSON
+    }
+  }
+  let locators: Record<string, LocatorSpec[]> | undefined;
+  const locatorsRaw = str(nb['locators-json']);
+  if (locatorsRaw) {
+    try {
+      const parsed = JSON.parse(locatorsRaw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const clean: Record<string, LocatorSpec[]> = {};
+        for (const [key, list] of Object.entries(parsed as Record<string, unknown>)) {
+          if (Array.isArray(list)) {
+            const validList = list.filter(isValidLocatorSpec);
+            if (validList.length > 0) clean[key] = validList;
+          }
+        }
+        if (Object.keys(clean).length > 0) locators = clean;
+      }
+    } catch {
+      // ignore invalid locators JSON
+    }
+  }
+  let waitPolicy: WaitPolicy | undefined;
+  const waitPolicyRaw = str(nb['wait-policy-json']);
+  if (waitPolicyRaw) {
+    try {
+      waitPolicy = sanitizeWaitPolicy(JSON.parse(waitPolicyRaw));
+    } catch {
+      // ignore invalid waitPolicy JSON
+    }
+  }
   return {
     name,
     description: str(yaml.description) ?? '',
@@ -245,6 +354,9 @@ export function parseSkillMd(text: string): Shortcut | null {
     ...(kind === 'prompt' || kind === 'recipe' ? { kind } : {}),
     ...(zeroTool ? { zeroTool: true } : {}),
     ...(steps ? { steps } : {}),
+    ...(domains?.length ? { domains } : {}),
+    ...(locators ? { locators } : {}),
+    ...(waitPolicy ? { waitPolicy } : {}),
   };
 }
 
