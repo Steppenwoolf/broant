@@ -1,7 +1,8 @@
 /**
  * Universal scoped DOM text extraction (selector + tail_items) with open Shadow DOM traversal.
- * Works for logs, tables, email threads, articles, or chat replies without site-specific hardcoding.
+ * Compacts long inline URLs BEFORE position/max_chars slicing so prose is never starved by URL bloat.
  */
+import { compactUrlsInText } from './url-compact';
 
 export interface ScopedReadArgs {
   selector: string;
@@ -9,6 +10,7 @@ export interface ScopedReadArgs {
   max_chars?: number;
   offset?: number;
   position?: 'top' | 'bottom' | 'viewport';
+  include_full_urls?: boolean;
 }
 
 export interface ScopedReadResult {
@@ -23,91 +25,100 @@ export interface ScopedReadResult {
 
 /**
  * Pure, self-contained DOM extractor injected via chrome.scripting.executeScript.
+ * Returns full selected text so URL compaction can run BEFORE slicing.
  */
-export function pageScopedExtract(params: {
+export function pageScopedExtractRaw(params: {
   selector: string;
   tailItems: number;
-  maxChars: number;
-  offset: number;
-  position: string;
-}): ScopedReadResult {
-  const queryAllDeep = (root: ParentNode, selector: string): Element[] => {
-    const results: Element[] = [];
-    const stack: ParentNode[] = [root];
-    const visited = new Set<ParentNode>();
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      if (visited.has(current)) continue;
-      visited.add(current);
-      try {
-        results.push(...Array.from(current.querySelectorAll(selector)));
-      } catch {
-        // Ignore invalid selector
-      }
-      const all = current.querySelectorAll('*');
-      for (let i = 0; i < all.length; i++) {
-        const sr = (all[i] as HTMLElement).shadowRoot;
+}): { selector: string; matched_count: number; returned_count: number; fullText: string } {
+  const collectRoots = (root: ParentNode): ParentNode[] => {
+    const roots: ParentNode[] = [root];
+    const visited = new Set<ParentNode>([root]);
+    const queue: ParentNode[] = [root];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const els = cur.querySelectorAll('*');
+      for (let i = 0; i < els.length; i++) {
+        const sr = (els[i] as HTMLElement).shadowRoot;
         if (sr && !visited.has(sr)) {
-          stack.push(sr);
+          visited.add(sr);
+          roots.push(sr);
+          queue.push(sr);
         }
       }
     }
-    return results;
+    return roots;
   };
 
-  const allMatches = queryAllDeep(document, params.selector);
+  const allMatches: Element[] = [];
+  for (const r of collectRoots(document)) {
+    try {
+      const found = r.querySelectorAll(params.selector);
+      for (let i = 0; i < found.length; i++) allMatches.push(found[i]);
+    } catch {
+      // Ignore invalid selector on a branch
+    }
+  }
+
   const selected =
     params.tailItems > 0 && allMatches.length > params.tailItems
       ? allMatches.slice(allMatches.length - params.tailItems)
       : allMatches;
 
   const fullText = selected
-    .map(el => ((el as HTMLElement).innerText ?? el.textContent ?? '').trim())
+    .map(el => (el.textContent ?? '').trim())
     .filter(Boolean)
     .join('\n\n---\n\n');
-
-  const maxChars = Math.max(100, params.maxChars);
-  let startOffset = Math.max(0, params.offset);
-  let slice = '';
-  let remaining = 0;
-
-  if (params.position === 'bottom') {
-    startOffset = Math.max(0, fullText.length - maxChars);
-    slice = fullText.slice(startOffset);
-    remaining = 0;
-  } else {
-    slice = fullText.slice(startOffset, startOffset + maxChars);
-    remaining = Math.max(0, fullText.length - (startOffset + slice.length));
-  }
 
   return {
     selector: params.selector,
     matched_count: allMatches.length,
     returned_count: selected.length,
-    content: slice,
-    offset: startOffset,
-    remaining,
-    total_chars: fullText.length,
+    fullText,
   };
 }
 
 export async function chromeScopedExtract(tabId: number, args: ScopedReadArgs): Promise<ScopedReadResult> {
   const results = await chrome.scripting.executeScript({
     target: { tabId },
-    func: pageScopedExtract,
+    func: pageScopedExtractRaw,
     args: [
       {
         selector: args.selector,
         tailItems: args.tail_items ?? 0,
-        maxChars: args.max_chars ?? 20_000,
-        offset: args.offset ?? 0,
-        position: args.position ?? 'bottom',
       },
     ],
   });
-  const res = results?.[0]?.result as ScopedReadResult | undefined;
-  if (!res) {
+  const raw = results?.[0]?.result as
+    | { selector: string; matched_count: number; returned_count: number; fullText: string }
+    | undefined;
+  if (!raw) {
     throw new Error(`Scoped extraction returned no result for tab ${tabId}`);
   }
-  return res;
+
+  // Compact long URLs BEFORE slicing so position="bottom" never loses prose to giant URL tails
+  const compacted = args.include_full_urls ? raw.fullText : compactUrlsInText(raw.fullText, 160);
+  const maxChars = Math.max(100, args.max_chars ?? 20_000);
+  let startOffset = Math.max(0, args.offset ?? 0);
+  let slice = '';
+  let remaining = 0;
+
+  if ((args.position ?? 'bottom') === 'bottom') {
+    startOffset = Math.max(0, compacted.length - maxChars);
+    slice = compacted.slice(startOffset);
+    remaining = 0;
+  } else {
+    slice = compacted.slice(startOffset, startOffset + maxChars);
+    remaining = Math.max(0, compacted.length - (startOffset + slice.length));
+  }
+
+  return {
+    selector: raw.selector,
+    matched_count: raw.matched_count,
+    returned_count: raw.returned_count,
+    content: slice,
+    offset: startOffset,
+    remaining,
+    total_chars: compacted.length,
+  };
 }

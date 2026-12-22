@@ -29,6 +29,47 @@ export interface LocatorSpec {
   css?: string;
 }
 
+/** Basic ReDoS guard: reject nested quantifiers and overly long patterns. */
+const UNSAFE_REGEX_RE = /(\*|\+|\{[^}]+\})\s*\)(\*|\+|\{)/;
+
+function isValidLocatorSpec(spec: unknown): spec is LocatorSpec {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return false;
+  const s = spec as Record<string, unknown>;
+  if (s.role !== undefined && (typeof s.role !== 'string' || s.role.length > 64)) return false;
+  if (s.name !== undefined) {
+    if (typeof s.name !== 'string' || s.name.length > 120 || UNSAFE_REGEX_RE.test(s.name)) return false;
+  }
+  if (s.css !== undefined && (typeof s.css !== 'string' || s.css.length > 240)) return false;
+  if (s.attr !== undefined) {
+    if (!s.attr || typeof s.attr !== 'object' || Array.isArray(s.attr)) return false;
+    for (const [k, v] of Object.entries(s.attr as Record<string, unknown>)) {
+      if (typeof k !== 'string' || typeof v !== 'string' || k.length > 64 || v.length > 120) return false;
+    }
+  }
+  return Boolean(s.role || s.name || s.attr || s.css);
+}
+
+function sanitizeWaitPolicy(raw: unknown): WaitPolicy | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const p = raw as Record<string, unknown>;
+  const clampNum = (v: unknown, min: number, max: number): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : undefined;
+  return {
+    ...(clampNum(p.pollMs, 5_000, 30_000) !== undefined ? { pollMs: clampNum(p.pollMs, 5_000, 30_000) } : {}),
+    ...(clampNum(p.stabilityMs, 5_000, 120_000) !== undefined
+      ? { stabilityMs: clampNum(p.stabilityMs, 5_000, 120_000) }
+      : {}),
+    ...(clampNum(p.maxWaitMs, 5_000, 420_000) !== undefined
+      ? { maxWaitMs: clampNum(p.maxWaitMs, 5_000, 420_000) }
+      : {}),
+    ...(clampNum(p.minInitialGraceMs, 0, 30_000) !== undefined
+      ? { minInitialGraceMs: clampNum(p.minInitialGraceMs, 0, 30_000) }
+      : {}),
+    ...(typeof p.requireNotBusy === 'boolean' ? { requireNotBusy: p.requireNotBusy } : {}),
+    ...(typeof p.sentinelOptional === 'boolean' ? { sentinelOptional: p.sentinelOptional } : {}),
+  };
+}
+
 export interface WaitPolicy {
   pollMs?: number;
   stabilityMs?: number;
@@ -281,7 +322,14 @@ export function parseSkillMd(text: string): Shortcut | null {
     try {
       const parsed = JSON.parse(locatorsRaw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        locators = parsed as Record<string, LocatorSpec[]>;
+        const clean: Record<string, LocatorSpec[]> = {};
+        for (const [key, list] of Object.entries(parsed as Record<string, unknown>)) {
+          if (Array.isArray(list)) {
+            const validList = list.filter(isValidLocatorSpec);
+            if (validList.length > 0) clean[key] = validList;
+          }
+        }
+        if (Object.keys(clean).length > 0) locators = clean;
       }
     } catch {
       // ignore invalid locators JSON
@@ -291,10 +339,7 @@ export function parseSkillMd(text: string): Shortcut | null {
   const waitPolicyRaw = str(nb['wait-policy-json']);
   if (waitPolicyRaw) {
     try {
-      const parsed = JSON.parse(waitPolicyRaw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        waitPolicy = parsed as WaitPolicy;
-      }
+      waitPolicy = sanitizeWaitPolicy(JSON.parse(waitPolicyRaw));
     } catch {
       // ignore invalid waitPolicy JSON
     }

@@ -41,12 +41,12 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
   it('does NOT fire premature done during a 35s reasoning pause while Stop button is visible', async () => {
     let now = 0;
     const samples: DomProbeSample[] = [
-      { url: 'https://google.com', textLen: 120, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
+      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelMatched: false, textMatched: false, textGoneMatched: false },
     ];
     let idx = 0;
     const res = await runWaitIdle(
@@ -75,6 +75,7 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
         return {
           url: 'https://google.com',
           textLen: tick === 1 ? 100 : 250,
+          childCount: tick === 1 ? 2 : 3,
           hash: tick === 1 ? 'h1' : 'h2',
           busyReasons: tick === 1 ? ['button:Stop'] : [],
           sentinelMatched: tick >= 2,
@@ -105,6 +106,7 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
         return {
           url: 'https://example.com',
           textLen: tick <= 2 ? 100 + tick * 50 : 200,
+          childCount: tick <= 2 ? tick : 2,
           hash: tick <= 2 ? `h${tick}` : 'h-final',
           busyReasons: [],
           sentinelMatched: false,
@@ -122,6 +124,39 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
     expect(res.reason).toBe('quiescent');
     expect(res.changed_since_start).toBe(true);
     expect(res.elapsed_ms).toBeGreaterThanOrEqual(21_000);
+  });
+
+  it('returns no_change when require_change is true and nothing ever mutates or goes busy', async () => {
+    let now = 0;
+    const res = await runWaitIdle(
+      1,
+      {
+        mode: 'idle',
+        require_change: true,
+        initial_change_timeout_ms: 15_000,
+        poll_interval_ms: 5_000,
+        stability_ms: 5_000,
+        timeout_ms: 60_000,
+      },
+      async () => ({
+        url: 'https://example.com',
+        textLen: 500,
+        childCount: 4,
+        hash: 'same',
+        busyReasons: [],
+        sentinelMatched: false,
+        textMatched: false,
+        textGoneMatched: false,
+      }),
+      undefined,
+      () => now,
+      async ms => {
+        now += ms;
+      },
+    );
+    expect(res.status).toBe('no_change');
+    expect(res.reason).toBe('no_mutation_or_busy_signal');
+    expect(res.ever_saw_busy).toBe(false);
   });
 });
 

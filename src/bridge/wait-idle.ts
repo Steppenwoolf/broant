@@ -1,10 +1,11 @@
 /**
- * Pause-safe, extension-local 3-Gate DOM idle watcher for long-running dynamic pages
+ * Pause-safe, zero-reflow extension-local 3-Gate DOM idle watcher for long-running dynamic pages
  * (e.g. reasoning LLMs, CI logs, SQL notebooks) without site-specific hardcoding.
  *
  * Gate A: Absence of generic busy signals (aria-busy, progressbar, data-streaming, Stop/Cancel button).
  * Gate B: Optional positive sentinel (until_text) fast-path exit once Gate A is clear.
- * Gate C: Scope text length + FNV-1a hash unchanged for stability_ms after initial grace or change.
+ * Gate C: Zero-reflow scope textContent.length + tail 16KB FNV-1a hash + childElementCount
+ *         unchanged for stability_ms after change/busy transition (or initial grace if require_change=false).
  */
 
 export interface WaitIdleArgs {
@@ -17,6 +18,8 @@ export interface WaitIdleArgs {
   poll_interval_ms?: number;
   stability_ms?: number;
   min_initial_grace_ms?: number;
+  initial_change_timeout_ms?: number;
+  require_change?: boolean;
   timeout_ms?: number;
   require_not_busy?: boolean;
 }
@@ -24,6 +27,7 @@ export interface WaitIdleArgs {
 export interface DomProbeSample {
   url: string;
   textLen: number;
+  childCount: number;
   hash: string;
   busyReasons: string[];
   sentinelMatched: boolean;
@@ -32,34 +36,48 @@ export interface DomProbeSample {
 }
 
 export interface WaitIdleResult {
-  status: 'done' | 'still_generating' | 'timeout';
+  status: 'done' | 'still_generating' | 'no_change' | 'timeout';
   reason: string;
   elapsed_ms: number;
   ticks: number;
   text_len: number;
   busy_reasons: string[];
   changed_since_start: boolean;
+  ever_saw_busy: boolean;
 }
 
-export type ProbeFn = (tabId: number, args: {
-  scopeSelector: string;
-  untilText: string;
-  text: string;
-  textGone: string;
-}) => Promise<DomProbeSample>;
+export type ProbeFn = (
+  tabId: number,
+  args: {
+    scopeSelector: string;
+    untilText: string;
+    text: string;
+    textGone: string;
+  },
+) => Promise<DomProbeSample>;
 
 export function clampWaitIdleOptions(args: WaitIdleArgs) {
   const pollIntervalMs = Math.min(15_000, Math.max(5_000, args.poll_interval_ms ?? 7_000));
   const stabilityMs = Math.min(120_000, Math.max(5_000, args.stability_ms ?? 15_000));
   const minInitialGraceMs = Math.min(30_000, Math.max(0, args.min_initial_grace_ms ?? 2_500));
+  const initialChangeTimeoutMs = Math.min(120_000, Math.max(5_000, args.initial_change_timeout_ms ?? 45_000));
   const timeoutMs = Math.min(420_000, Math.max(5_000, args.timeout_ms ?? 120_000));
   const requireNotBusy = args.require_not_busy !== false;
-  return { pollIntervalMs, stabilityMs, minInitialGraceMs, timeoutMs, requireNotBusy };
+  const requireChange = Boolean(args.require_change);
+  return {
+    pollIntervalMs,
+    stabilityMs,
+    minInitialGraceMs,
+    initialChangeTimeoutMs,
+    timeoutMs,
+    requireNotBusy,
+    requireChange,
+  };
 }
 
 /**
- * Pure, self-contained function injected into the page via chrome.scripting.executeScript.
- * Must not reference any outer module symbols.
+ * Pure, self-contained, zero-reflow function injected into the page via chrome.scripting.executeScript.
+ * Uses textContent (never document.body.innerText) and a single targeted selector pass per root.
  */
 export function pageDomProbe(params: {
   scopeSelector: string;
@@ -77,75 +95,83 @@ export function pageDomProbe(params: {
     return rect.width > 0 && rect.height > 0;
   };
 
-  const queryAllDeep = (root: ParentNode, selector: string): Element[] => {
-    const results: Element[] = [];
-    const stack: ParentNode[] = [root];
-    const visited = new Set<ParentNode>();
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      if (visited.has(current)) continue;
-      visited.add(current);
-      try {
-        results.push(...Array.from(current.querySelectorAll(selector)));
-      } catch {
-        // Ignore invalid selector on a branch
-      }
-      const all = current.querySelectorAll('*');
-      for (let i = 0; i < all.length; i++) {
-        const sr = (all[i] as HTMLElement).shadowRoot;
-        if (sr && !visited.has(sr)) {
-          stack.push(sr);
-        }
+  // Collect document + open shadow roots (only inspect elements that may host shadow DOM)
+  const roots: ParentNode[] = [document];
+  const visited = new Set<ParentNode>([document]);
+  const collectShadows = (root: ParentNode) => {
+    const candidates = root.querySelectorAll('*');
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i] as HTMLElement;
+      if (el.shadowRoot && !visited.has(el.shadowRoot)) {
+        visited.add(el.shadowRoot);
+        roots.push(el.shadowRoot);
+        collectShadows(el.shadowRoot);
       }
     }
-    return results;
   };
+  collectShadows(document);
 
-  let scopeNodes: Element[] = [];
+  let scopeRoot: Element | null = null;
   if (params.scopeSelector) {
-    scopeNodes = queryAllDeep(document, params.scopeSelector);
+    for (const r of roots) {
+      try {
+        const found = r.querySelectorAll(params.scopeSelector);
+        if (found.length > 0) scopeRoot = found[found.length - 1];
+      } catch {
+        // Ignore invalid selector
+      }
+    }
   }
-  const scopeRoot: ParentNode = scopeNodes.length > 0 ? scopeNodes[scopeNodes.length - 1] : document;
-  const scopeText =
-    scopeNodes.length > 0
-      ? scopeNodes.map(n => (n.textContent ?? '')).join('\n')
-      : (document.body?.innerText ?? document.body?.textContent ?? '');
 
-  // FNV-1a 32-bit hash over normalized length + head/mid/tail slices for fast change detection
+  const targetNode: ParentNode = scopeRoot ?? document.body ?? document;
+  // Zero-reflow text read: textContent avoids synchronous Blink layout recalculation on ~1 MB pages
+  const fullText = (targetNode as Node).textContent ?? '';
+  const len = fullText.length;
+  const childCount = scopeRoot ? scopeRoot.childElementCount : (document.body?.childElementCount ?? 0);
+
+  // Fast FNV-1a 32-bit hash over the last 16 KB (streaming appends mutate the tail)
+  const tailStart = len > 16_384 ? len - 16_384 : 0;
   let h = 0x811c9dc5;
-  const len = scopeText.length;
-  const step = len > 16_000 ? Math.floor(len / 8_000) : 1;
-  for (let i = 0; i < len; i += step) {
-    h ^= scopeText.charCodeAt(i);
+  for (let i = tailStart; i < len; i++) {
+    h ^= fullText.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
   }
   const hash = (h >>> 0).toString(16).padStart(8, '0');
 
-  // Gate A: Universal busy indicators
+  // Gate A: Single native selector pass per root for busy elements and Stop/Cancel buttons
   const busyReasons: string[] = [];
-  const busyEls = queryAllDeep(
-    scopeRoot,
-    '[aria-busy="true"], [role="progressbar"], [data-streaming="true"], [data-is-streaming="true"]',
-  );
-  for (const el of busyEls) {
-    if (isVisible(el)) {
-      const tag = el.tagName.toLowerCase();
-      const role = el.getAttribute('role') || el.getAttribute('aria-busy') || 'streaming';
-      busyReasons.push(`${tag}:${role}`);
-      if (busyReasons.length >= 3) break;
-    }
-  }
+  const stopRe = /(?:^|[\s\-_:])(stop|cancel|abort|зупинити|скасувати|abbrechen)(?:$|[\s\-_:])/i;
+  const busyQuery =
+    '[aria-busy="true"], [role="progressbar"], [data-streaming="true"], [data-is-streaming="true"], button, [role="button"]';
 
-  if (busyReasons.length < 3) {
-    const stopRe = /^(stop|cancel|abort|зупинити|скасувати|abbrechen)\b/i;
-    const buttons = queryAllDeep(document, 'button, [role="button"]');
-    for (const btn of buttons) {
-      if (!isVisible(btn)) continue;
-      if ((btn as HTMLButtonElement).disabled || btn.getAttribute('aria-disabled') === 'true') continue;
-      const label = (btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.textContent || '').trim();
-      if (label && label.length <= 40 && stopRe.test(label)) {
-        busyReasons.push(`button:${label.slice(0, 24)}`);
-        break;
+  outer: for (const r of roots) {
+    const matched = r.querySelectorAll(busyQuery);
+    for (let i = 0; i < matched.length; i++) {
+      const el = matched[i];
+      const tag = el.tagName.toLowerCase();
+      const isControl = tag === 'button' || el.getAttribute('role') === 'button';
+
+      if (!isControl) {
+        if (isVisible(el)) {
+          const role = el.getAttribute('role') || el.getAttribute('aria-busy') || 'streaming';
+          busyReasons.push(`${tag}:${role}`);
+          if (busyReasons.length >= 3) break outer;
+        }
+        continue;
+      }
+
+      if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const rawLabel = (
+        el.getAttribute('aria-label') ||
+        el.getAttribute('title') ||
+        el.textContent ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (rawLabel && rawLabel.length <= 48 && stopRe.test(rawLabel) && isVisible(el)) {
+        busyReasons.push(`button:${rawLabel.slice(0, 24)}`);
+        if (busyReasons.length >= 3) break outer;
       }
     }
   }
@@ -153,11 +179,12 @@ export function pageDomProbe(params: {
   return {
     url: location.href,
     textLen: len,
+    childCount,
     hash,
     busyReasons,
-    sentinelMatched: Boolean(params.untilText && scopeText.includes(params.untilText)),
-    textMatched: Boolean(params.text && scopeText.includes(params.text)),
-    textGoneMatched: Boolean(params.textGone && !scopeText.includes(params.textGone)),
+    sentinelMatched: Boolean(params.untilText && fullText.includes(params.untilText)),
+    textMatched: Boolean(params.text && fullText.includes(params.text)),
+    textGoneMatched: Boolean(params.textGone && !fullText.includes(params.textGone)),
   };
 }
 
@@ -191,10 +218,13 @@ export async function runWaitIdle(
   let ticks = 0;
   let initialHash: string | null = null;
   let initialLen: number | null = null;
+  let initialChildren: number | null = null;
   let lastHash = '';
   let lastLen = 0;
+  let lastChildren = 0;
   let lastChangeAt = start;
   let changedSinceStart = false;
+  let everSawBusy = false;
   let lastSample: DomProbeSample | null = null;
 
   while (true) {
@@ -207,6 +237,7 @@ export async function runWaitIdle(
         text_len: lastSample?.textLen ?? 0,
         busy_reasons: lastSample?.busyReasons ?? [],
         changed_since_start: changedSinceStart,
+        ever_saw_busy: everSawBusy,
       };
     }
 
@@ -221,25 +252,33 @@ export async function runWaitIdle(
     const now = nowFn();
     const elapsed = Math.max(0, now - start);
     const isBusy = opts.requireNotBusy && sample.busyReasons.length > 0;
+    if (isBusy) {
+      everSawBusy = true;
+    } else if (everSawBusy) {
+      // Transition from busy -> not busy counts as genuine progress even if text stayed brief
+      changedSinceStart = true;
+    }
 
     if (initialHash === null) {
       initialHash = sample.hash;
       initialLen = sample.textLen;
+      initialChildren = sample.childCount;
       lastHash = sample.hash;
       lastLen = sample.textLen;
+      lastChildren = sample.childCount;
       lastChangeAt = now;
     } else {
-      if (sample.hash !== initialHash || sample.textLen !== initialLen) {
+      if (sample.hash !== initialHash || sample.textLen !== initialLen || sample.childCount !== initialChildren) {
         changedSinceStart = true;
       }
-      if (sample.hash !== lastHash || sample.textLen !== lastLen) {
+      if (sample.hash !== lastHash || sample.textLen !== lastLen || sample.childCount !== lastChildren) {
         lastHash = sample.hash;
         lastLen = sample.textLen;
+        lastChildren = sample.childCount;
         lastChangeAt = now;
       }
     }
 
-    // Direct non-idle modes
     if (mode === 'url' && args.url && sample.url.includes(args.url)) {
       return {
         status: 'done',
@@ -249,6 +288,7 @@ export async function runWaitIdle(
         text_len: sample.textLen,
         busy_reasons: sample.busyReasons,
         changed_since_start: changedSinceStart,
+        ever_saw_busy: everSawBusy,
       };
     }
     if (mode === 'text' && args.text && sample.textMatched && !isBusy) {
@@ -260,6 +300,7 @@ export async function runWaitIdle(
         text_len: sample.textLen,
         busy_reasons: sample.busyReasons,
         changed_since_start: changedSinceStart,
+        ever_saw_busy: everSawBusy,
       };
     }
     if (mode === 'text_gone' && args.text_gone && sample.textGoneMatched && !isBusy) {
@@ -271,6 +312,7 @@ export async function runWaitIdle(
         text_len: sample.textLen,
         busy_reasons: sample.busyReasons,
         changed_since_start: changedSinceStart,
+        ever_saw_busy: everSawBusy,
       };
     }
 
@@ -284,23 +326,40 @@ export async function runWaitIdle(
         text_len: sample.textLen,
         busy_reasons: sample.busyReasons,
         changed_since_start: changedSinceStart,
+        ever_saw_busy: everSawBusy,
       };
     }
 
-    // Gate C: Mutation quiescence (only after Gate A clear and initial grace / change)
+    // Gate C: Mutation quiescence
     if (mode === 'idle' && !isBusy) {
       const stableFor = now - lastChangeAt;
-      const pastGrace = changedSinceStart || elapsed >= opts.minInitialGraceMs;
-      if (pastGrace && stableFor >= opts.stabilityMs) {
-        return {
-          status: 'done',
-          reason: 'quiescent',
-          elapsed_ms: elapsed,
-          ticks,
-          text_len: sample.textLen,
-          busy_reasons: [],
-          changed_since_start: changedSinceStart,
-        };
+      if (opts.requireChange && !changedSinceStart && !everSawBusy) {
+        if (elapsed >= opts.initialChangeTimeoutMs) {
+          return {
+            status: 'no_change',
+            reason: 'no_mutation_or_busy_signal',
+            elapsed_ms: elapsed,
+            ticks,
+            text_len: sample.textLen,
+            busy_reasons: [],
+            changed_since_start: false,
+            ever_saw_busy: false,
+          };
+        }
+      } else {
+        const pastGrace = changedSinceStart || elapsed >= opts.minInitialGraceMs;
+        if (pastGrace && stableFor >= opts.stabilityMs) {
+          return {
+            status: 'done',
+            reason: 'quiescent',
+            elapsed_ms: elapsed,
+            ticks,
+            text_len: sample.textLen,
+            busy_reasons: [],
+            changed_since_start: changedSinceStart,
+            ever_saw_busy: everSawBusy,
+          };
+        }
       }
     }
 
@@ -313,6 +372,7 @@ export async function runWaitIdle(
         text_len: sample.textLen,
         busy_reasons: sample.busyReasons,
         changed_since_start: changedSinceStart,
+        ever_saw_busy: everSawBusy,
       };
     }
 

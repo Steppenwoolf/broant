@@ -5,7 +5,6 @@
  */
 import type { LocatorSpec, Shortcut, WaitPolicy } from '@src/store/shortcuts';
 import { listShortcuts } from '@src/store/shortcuts';
-import { compactUrlsInText } from './url-compact';
 import { chromeProbeDom, runWaitIdle } from './wait-idle';
 import type { WaitIdleResult } from './wait-idle';
 import { chromeScopedExtract } from './scoped-read';
@@ -101,15 +100,31 @@ export async function findBridgeShortcut(shortcutId: string): Promise<Shortcut |
  */
 export function pageFillByLocatorAndSubmit(params: {
   specs: LocatorSpec[];
+  submitSpecs?: LocatorSpec[];
   payload: string;
   submit: boolean;
-}): { ok: boolean; matched_via?: string; error?: string } {
+}): { ok: boolean; matched_via?: string; submitted_via?: string; length_ok?: boolean; error?: string } {
   const isVisible = (el: Element): boolean => {
     const htmlEl = el as HTMLElement;
     const style = window.getComputedStyle(htmlEl);
     if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
     const rect = htmlEl.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
+  };
+
+  const compileSafeMatcher = (pattern: string): ((text: string) => boolean) => {
+    const unsafeRe = /(\*|\+|\{[^}]+\})\s*\)(\*|\+|\{)/;
+    if (!pattern || pattern.length > 120 || unsafeRe.test(pattern)) {
+      const needle = pattern.toLowerCase();
+      return text => text.toLowerCase().includes(needle);
+    }
+    try {
+      const re = new RegExp(pattern, 'i');
+      return text => re.test(text);
+    } catch {
+      const needle = pattern.toLowerCase();
+      return text => text.toLowerCase().includes(needle);
+    }
   };
 
   const allDeep = (root: ParentNode): Element[] => {
@@ -156,61 +171,66 @@ export function pageFillByLocatorAndSubmit(params: {
       .replace(/\s+/g, ' ')
       .trim();
 
-  const elements = allDeep(document);
-  let target: Element | null = null;
-  let matchedVia = '';
-
-  for (const spec of params.specs) {
-    if (spec.role || spec.name) {
-      const wantedRole = spec.role?.toLowerCase();
-      const nameRe = spec.name ? new RegExp(spec.name, 'i') : null;
-      const matches = elements.filter(el => {
-        if (!isVisible(el)) return false;
-        if (wantedRole && getRole(el) !== wantedRole) return false;
-        if (nameRe && !nameRe.test(getAccessibleName(el))) return false;
-        return true;
-      });
-      if (matches.length > 0) {
-        target = matches[matches.length - 1];
-        matchedVia = `semantic(role=${wantedRole ?? '*'},name=${spec.name ?? '*'})`;
-        break;
-      }
-    }
-    if (spec.attr && Object.keys(spec.attr).length > 0) {
-      const entries = Object.entries(spec.attr);
-      const matches = elements.filter(
-        el => isVisible(el) && entries.every(([k, v]) => el.getAttribute(k) === v),
-      );
-      if (matches.length > 0) {
-        target = matches[matches.length - 1];
-        matchedVia = `attr(${entries.map(([k, v]) => `${k}=${v}`).join(',')})`;
-        break;
-      }
-    }
-    if (spec.css) {
-      const matches: Element[] = [];
-      for (const el of elements) {
-        try {
-          if (el.matches(spec.css) && isVisible(el)) matches.push(el);
-        } catch {
-          // Ignore invalid selector
+  const findBySpecs = (elements: Element[], specs: LocatorSpec[]): { el: Element; via: string } | null => {
+    for (const spec of specs) {
+      if (spec.role || spec.name) {
+        const wantedRole = spec.role?.toLowerCase();
+        const matchName = spec.name ? compileSafeMatcher(spec.name) : null;
+        const matches = elements.filter(el => {
+          if (!isVisible(el)) return false;
+          if (wantedRole && getRole(el) !== wantedRole) return false;
+          if (matchName && !matchName(getAccessibleName(el))) return false;
+          return true;
+        });
+        if (matches.length > 0) {
+          return { el: matches[matches.length - 1], via: `semantic(role=${wantedRole ?? '*'},name=${spec.name ?? '*'})` };
         }
       }
-      if (matches.length > 0) {
-        target = matches[matches.length - 1];
-        matchedVia = `css(${spec.css})`;
-        break;
+      if (spec.attr && Object.keys(spec.attr).length > 0) {
+        const entries = Object.entries(spec.attr);
+        const matches = elements.filter(
+          el => isVisible(el) && entries.every(([k, v]) => el.getAttribute(k) === v),
+        );
+        if (matches.length > 0) {
+          return { el: matches[matches.length - 1], via: `attr(${entries.map(([k, v]) => `${k}=${v}`).join(',')})` };
+        }
+      }
+      if (spec.css) {
+        const matches: Element[] = [];
+        for (const el of elements) {
+          try {
+            if (el.matches(spec.css) && isVisible(el)) matches.push(el);
+          } catch {
+            // Ignore invalid selector
+          }
+        }
+        if (matches.length > 0) {
+          return { el: matches[matches.length - 1], via: `css(${spec.css})` };
+        }
       }
     }
-  }
+    return null;
+  };
 
-  if (!target) {
+  const elements = allDeep(document);
+  const found = findBySpecs(elements, params.specs);
+  if (!found) {
     return { ok: false, error: 'No visible element matched any LocatorSpec fallback' };
   }
 
+  const target = found.el;
   const htmlTarget = target as HTMLElement;
   htmlTarget.focus();
 
+  const readBackLen = (): number => {
+    if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+      return target.value.length;
+    }
+    return (htmlTarget.textContent ?? '').length;
+  };
+
+  // Chunked insertion to avoid >6KB truncation in modern editors
+  const chunkSize = 2000;
   if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
     const proto = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -222,7 +242,6 @@ export function pageFillByLocatorAndSubmit(params: {
     target.dispatchEvent(new Event('input', { bubbles: true }));
     target.dispatchEvent(new Event('change', { bubbles: true }));
   } else {
-    // contenteditable / rich-textarea
     const sel = window.getSelection();
     if (sel) {
       const range = document.createRange();
@@ -230,23 +249,75 @@ export function pageFillByLocatorAndSubmit(params: {
       sel.removeAllRanges();
       sel.addRange(range);
     }
-    const inserted = document.execCommand?.('insertText', false, params.payload);
-    if (!inserted) {
+    let insertedAll = true;
+    for (let i = 0; i < params.payload.length; i += chunkSize) {
+      let end = Math.min(i + chunkSize, params.payload.length);
+      if (end < params.payload.length) {
+        const code = params.payload.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+      }
+      const chunk = params.payload.slice(i, end);
+      const ok = document.execCommand?.('insertText', false, chunk);
+      if (!ok) {
+        insertedAll = false;
+        break;
+      }
+      i = end - chunkSize;
+    }
+    if (!insertedAll) {
       htmlTarget.textContent = params.payload;
-      htmlTarget.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: params.payload }));
+      htmlTarget.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: params.payload }),
+      );
     }
   }
 
-  if (params.submit) {
-    htmlTarget.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }),
-    );
-    htmlTarget.dispatchEvent(
-      new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }),
-    );
+  const actualLen = readBackLen();
+  const minExpected = Math.floor(params.payload.length * 0.95);
+  const lengthOk = actualLen >= minExpected;
+  if (!lengthOk) {
+    return {
+      ok: false,
+      matched_via: found.via,
+      length_ok: false,
+      error: `Fill read-back truncated: got ${actualLen}/${params.payload.length} chars (<95%)`,
+    };
   }
 
-  return { ok: true, matched_via: matchedVia };
+  let submittedVia: string | undefined;
+  if (params.submit) {
+    const submitMatch = params.submitSpecs?.length ? findBySpecs(allDeep(document), params.submitSpecs) : null;
+    if (submitMatch && !(submitMatch.el as HTMLButtonElement).disabled && submitMatch.el.getAttribute('aria-disabled') !== 'true') {
+      (submitMatch.el as HTMLElement).click();
+      submittedVia = `click:${submitMatch.via}`;
+    } else {
+      htmlTarget.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        }),
+      );
+      htmlTarget.dispatchEvent(
+        new KeyboardEvent('keyup', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        }),
+      );
+      submittedVia = 'synthetic_enter';
+    }
+  }
+
+  return { ok: true, matched_via: found.via, submitted_via: submittedVia, length_ok: true };
 }
 
 export interface RunBridgeShortcutArgs {
@@ -278,12 +349,14 @@ export async function executeBridgeShortcut(
 ): Promise<RunBridgeShortcutResult> {
   let matchedVia: string | undefined;
   const composerSpecs = shortcut.locators?.composer;
+  const submitSpecs = shortcut.locators?.submit_btn;
+  let didSubmit = false;
 
   if (typeof args.payload === 'string' && args.payload.length > 0 && composerSpecs?.length) {
     const fillRes = await chrome.scripting.executeScript({
       target: { tabId },
       func: pageFillByLocatorAndSubmit,
-      args: [{ specs: composerSpecs, payload: args.payload, submit: true }],
+      args: [{ specs: composerSpecs, submitSpecs, payload: args.payload, submit: true }],
     });
     const out = fillRes?.[0]?.result as { ok: boolean; matched_via?: string; error?: string } | undefined;
     if (!out?.ok) {
@@ -294,6 +367,7 @@ export async function executeBridgeShortcut(
       };
     }
     matchedVia = out.matched_via;
+    didSubmit = true;
   }
 
   const wp: WaitPolicy = shortcut.waitPolicy ?? {};
@@ -305,6 +379,7 @@ export async function executeBridgeShortcut(
       poll_interval_ms: args.poll_interval_ms ?? wp.pollMs ?? 7_000,
       stability_ms: args.stability_ms ?? wp.stabilityMs ?? 15_000,
       min_initial_grace_ms: wp.minInitialGraceMs ?? 2_500,
+      require_change: didSubmit,
       timeout_ms: args.timeout_ms ?? wp.maxWaitMs ?? 120_000,
       require_not_busy: wp.requireNotBusy !== false,
     },
@@ -323,9 +398,10 @@ export async function executeBridgeShortcut(
       tail_items: args.tail_items ?? 1,
       max_chars: args.max_chars ?? 20_000,
       position: 'bottom',
+      include_full_urls: includeFullUrls,
     });
     matchedContainers = extracted.matched_count;
-    output = includeFullUrls ? extracted.content : compactUrlsInText(extracted.content, 160);
+    output = extracted.content;
   }
 
   return {

@@ -1,11 +1,11 @@
 import type { BridgeClient } from './client';
 import type { BridgeInboundMessage, CallToolRequest, CloseToolSessionRequest } from './types';
 import { BridgeToolSessionManager } from './tool-sessions';
-import { compactUrl, compactUrlsInText } from './url-compact';
+import { compactUrl } from './url-compact';
 import { chromeProbeDom, runWaitIdle } from './wait-idle';
 import type { WaitIdleArgs } from './wait-idle';
 import { chromeScopedExtract } from './scoped-read';
-import { executeBridgeShortcut, findBridgeShortcut, listBridgeShortcuts } from './shortcut-runner';
+import { executeBridgeShortcut, domainMatches, findBridgeShortcut, listBridgeShortcuts } from './shortcut-runner';
 import type { RunBridgeShortcutArgs } from './shortcut-runner';
 import type { RunManager, PanelConnection } from '@src/extension/run-manager';
 import type { PanelEvent } from '@src/ui/protocol';
@@ -270,6 +270,7 @@ export class BridgeDispatcher {
               ? { mode: 'tab_id', tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId }
               : undefined,
         );
+        await this.assertTabAllowedForBridge(targetTabId, shortcut.domains);
         const res = await executeBridgeShortcut(
           targetTabId,
           shortcut,
@@ -331,6 +332,27 @@ export class BridgeDispatcher {
 
     if (msg.type === 'execute_task' || (msg as { action?: string }).action === 'execute_task') {
       await this.handleExecuteTask(msg as Extract<BridgeInboundMessage, { type: 'execute_task' }>);
+    }
+  }
+
+  private async assertTabAllowedForBridge(tabId: number, requiredShortcutDomains?: string[]): Promise<void> {
+    if (typeof chrome === 'undefined' || !chrome.tabs?.get) return;
+    const tab = await chrome.tabs.get(tabId);
+    const url = tab?.url ?? '';
+    const allowedDomains = this.client.getAllowedDomains?.() ?? ['*'];
+    if (!url || !isUrlAllowed(url, allowedDomains)) {
+      throw Object.assign(new Error(`Tab ${tabId} URL is blocked by Agent Bridge domain/scheme policy`), {
+        code: 'URL_NOT_ALLOWED',
+      });
+    }
+    if (requiredShortcutDomains?.length) {
+      const host = new URL(url).hostname;
+      if (!domainMatches(host, requiredShortcutDomains)) {
+        throw Object.assign(
+          new Error(`Shortcut is not allowed on domain "${host}" (expected: ${requiredShortcutDomains.join(', ')})`),
+          { code: 'SHORTCUT_DOMAIN_MISMATCH' },
+        );
+      }
     }
   }
 
@@ -419,6 +441,7 @@ export class BridgeDispatcher {
       ) {
         const targetTabId = await this.resolveTargetTab(msg.target ?? (msg.session_id ? { tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId } : undefined));
         currentTabId = targetTabId;
+        await this.assertTabAllowedForBridge(targetTabId);
         const waitArgs = resolvedArgs as WaitIdleArgs;
         const waitResult = await runWaitIdle(
           targetTabId,
@@ -443,6 +466,7 @@ export class BridgeDispatcher {
       if (resolvedTool === 'read' && typeof resolvedArgs.selector === 'string' && resolvedArgs.selector.trim()) {
         const targetTabId = await this.resolveTargetTab(msg.target ?? (msg.session_id ? { tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId } : undefined));
         currentTabId = targetTabId;
+        await this.assertTabAllowedForBridge(targetTabId);
         const includeFullUrls = Boolean(resolvedArgs.include_full_urls);
         const scoped = await chromeScopedExtract(targetTabId, {
           selector: resolvedArgs.selector.trim(),
@@ -450,8 +474,8 @@ export class BridgeDispatcher {
           max_chars: typeof resolvedArgs.maxChars === 'number' ? resolvedArgs.maxChars : 20_000,
           offset: typeof resolvedArgs.offset === 'number' ? resolvedArgs.offset : 0,
           position: (resolvedArgs.position as 'top' | 'bottom' | 'viewport' | undefined) ?? 'bottom',
+          include_full_urls: includeFullUrls,
         });
-        const content = includeFullUrls ? scoped.content : compactUrlsInText(scoped.content, 160);
         clearTimeout(timer);
         this.client.send({
           type: 'tool_result',
@@ -461,10 +485,7 @@ export class BridgeDispatcher {
           ok: true,
           data: {
             ok: true,
-            data: {
-              ...scoped,
-              content,
-            },
+            data: scoped,
           },
           duration_ms: Date.now() - startTime,
         });
