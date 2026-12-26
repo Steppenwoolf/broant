@@ -25,10 +25,13 @@ Extension Background Service Worker (src/extension/)
 
 ## Key Subsystems
 
-1. **Agent Bridge & MCP (`packages/mcp/` + `src/bridge/`):**
-   - Auto-electing Leader/Relay hub avoids `EADDRINUSE` across multiple IDE clients.
+1. **Agent Bridge & MCP (`packages/mcp/` + `src/bridge/` + `scripts/`):**
+   - Auto-electing Leader/Relay hub (`bridge-hub.ts`) avoids `EADDRINUSE` across multiple IDE clients and emits explicit `error` frames to open relay WebSockets when `pendingRelay` entries expire.
    - `protocol.ts` auto-generates `~/.broant/bridge.token` (`0600`) when missing.
-   - `tool-sessions.ts` enforces `siteRulesStorage` URL policies and gates `files` / `browser_upload` behind `bridgeAllowFileUploads`.
+   - `tool-sessions.ts` enforces `siteRulesStorage` URL policies and gates both `call_tool:upload` (`browser_upload`) and `run_shortcut` `attachments` behind `bridgeAllowFileUploads` (default `false`).
+   - `text-integrity.ts` + `shortcut-runner.ts` implement atomic insertion (`paste` → `execCommand_atomic` → `native_setter` → `textContent_atomic`) with fail-closed FNV-1a verification (`payload_integrity_mismatch`), plus `attachments` upload (`file_input` → `composer_paste` → `composer_drop`, returning `attachments_uploaded` and `attachment_method`).
+   - `wait-idle.ts` runs a 3-gate pause-safe DOM idle watcher that separates strong busy signals (`button:Stop`, `progressbar`, `data-streaming`) from ambient `aria-busy="true"`, checks ancestor visibility/`inert`/`aria-hidden`, and compares against pre-submit `baseline_aria_busy_count`.
+   - `scripts/pack_context.py` builds `<= 280 KiB` `.md` shards and Python/TS/JS symbol maps with `<!-- EOF: ... -->` sentinels; `scripts/broant_ctl.py` adds `--attach` and `--auto-attach-bytes` (default `8192`).
 
 2. **Agent Loop & Local LLM Support (`src/agent/`):**
    - `loop.ts` manages turns, compaction, and context elision (`0.85 × threshold` for `lmstudio`/`ollama`).

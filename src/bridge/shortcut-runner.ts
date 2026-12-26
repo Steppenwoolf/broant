@@ -692,7 +692,7 @@ export interface ExecuteBridgeShortcutOptions {
     tabId: number,
     attachments: BridgeAttachment[],
     selector?: string,
-  ) => Promise<{ ok: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; method?: string; error?: string }>;
   attachSettleMs?: number;
 }
 
@@ -702,6 +702,7 @@ export interface RunBridgeShortcutResult {
   matched_via?: string;
   method?: string;
   attachments_uploaded?: string[];
+  attachment_method?: string;
   verification?: TextVerificationResult;
   wait?: WaitIdleResult;
   output?: string;
@@ -735,13 +736,36 @@ export async function executeBridgeShortcut(
   let fillMethod: string | undefined;
   let verification: TextVerificationResult | undefined;
   let attachmentsUploaded: string[] | undefined;
+  let attachmentMethod: string | undefined;
+  let baselineAriaBusyCount: number | undefined;
   const composerSpecs = shortcut.locators?.composer;
   const submitSpecs = shortcut.locators?.submit_btn;
   let didSubmit = false;
 
+  // Capture pre-submit ambient aria-busy count so stale permanent aria-busy="true" containers
+  // (e.g. SPA wrappers) do not mask real Stop buttons or stall Gate B/Gate C at the deadline.
+  if (
+    (args.attachments && args.attachments.length > 0) ||
+    (typeof args.payload === 'string' && args.payload.length > 0 && composerSpecs?.length)
+  ) {
+    try {
+      const pre = await chromeProbeDom(tabId, {
+        scopeSelector: '',
+        untilText: '',
+        text: '',
+        textGone: '',
+      });
+      if ((pre.strongBusyReasons?.length ?? 0) === 0 && typeof pre.ariaBusyCount === 'number') {
+        baselineAriaBusyCount = pre.ariaBusyCount;
+      }
+    } catch {
+      // Best-effort baseline; fall back to counting all aria-busy signals
+    }
+  }
+
   if (args.attachments && args.attachments.length > 0) {
     try {
-      let uploadOut: { ok: boolean; error?: string } | undefined;
+      let uploadOut: { ok: boolean; method?: string; error?: string } | undefined;
       if (opts?.uploadAttachments) {
         uploadOut = await opts.uploadAttachments(tabId, args.attachments, args.attachmentSelector);
       } else {
@@ -756,7 +780,7 @@ export async function executeBridgeShortcut(
             },
           ],
         });
-        uploadOut = res?.[0]?.result as { ok: boolean; error?: string } | undefined;
+        uploadOut = res?.[0]?.result as { ok: boolean; method?: string; error?: string } | undefined;
       }
       if (!uploadOut?.ok) {
         return {
@@ -766,6 +790,7 @@ export async function executeBridgeShortcut(
         };
       }
       attachmentsUploaded = args.attachments.map(a => a.name);
+      attachmentMethod = uploadOut.method;
       await abortableSleep(opts?.attachSettleMs ?? 400, signal);
     } catch (err) {
       return {
@@ -819,6 +844,7 @@ export async function executeBridgeShortcut(
       require_change: didSubmit,
       timeout_ms: args.timeout_ms ?? wp.maxWaitMs ?? 120_000,
       require_not_busy: wp.requireNotBusy !== false,
+      baseline_aria_busy_count: baselineAriaBusyCount,
     },
     chromeProbeDom,
     signal,
@@ -856,6 +882,7 @@ export async function executeBridgeShortcut(
     ...(matchedVia ? { matched_via: matchedVia } : {}),
     ...(fillMethod ? { method: fillMethod } : {}),
     ...(attachmentsUploaded ? { attachments_uploaded: attachmentsUploaded } : {}),
+    ...(attachmentMethod ? { attachment_method: attachmentMethod } : {}),
     ...(verification ? { verification } : {}),
     wait: waitRes,
     output,

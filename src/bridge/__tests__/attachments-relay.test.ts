@@ -95,7 +95,26 @@ describe('dispatcher run_shortcut file_uploads_disabled gate', () => {
 describe('executeBridgeShortcut attachment order & fail-closed behavior', () => {
   it('uploads attachments before fill and fails closed without submitting on upload failure', async () => {
     const order: string[] = [];
-    const executeScript = vi.fn(async () => {
+    const executeScript = vi.fn(async (opts: { func?: { name?: string } }) => {
+      if (opts?.func?.name === 'pageDomProbe') {
+        return [
+          {
+            result: {
+              url: 'https://gemini.google.com/app/t',
+              textLen: 10,
+              childCount: 1,
+              hash: 'h',
+              busyReasons: [],
+              strongBusyReasons: [],
+              ariaBusyReasons: [],
+              ariaBusyCount: 0,
+              sentinelCount: 0,
+              textMatched: false,
+              textGoneMatched: false,
+            },
+          },
+        ];
+      }
       order.push('fill');
       return [{ result: { ok: false, error: 'stop_after_fill' } }];
     });
@@ -104,7 +123,7 @@ describe('executeBridgeShortcut attachment order & fail-closed behavior', () => 
     const skill = BUILTIN_BRIDGE_SKILLS[0];
     const att = [{ name: 'part1.md', mimeType: 'text/markdown', base64: Buffer.from('abc').toString('base64') }];
 
-    // Case 1: upload fails -> fail closed, executeScript never called
+    // Case 1: upload fails -> fail closed, fill never called
     const failRes = await executeBridgeShortcut(123, skill, { payload: 'cue', attachments: att }, undefined, {
       uploadAttachments: async () => {
         order.push('upload_fail');
@@ -114,7 +133,7 @@ describe('executeBridgeShortcut attachment order & fail-closed behavior', () => 
     });
     expect(failRes.ok).toBe(false);
     expect(failRes.error).toContain('attachment_upload_failed');
-    expect(executeScript).not.toHaveBeenCalled();
+    expect(order).toEqual(['upload_fail']);
 
     // Case 2: upload succeeds -> fill runs strictly after upload
     const okFillRes = await executeBridgeShortcut(123, skill, { payload: 'cue', attachments: att }, undefined, {

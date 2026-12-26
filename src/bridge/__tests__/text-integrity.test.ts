@@ -38,17 +38,41 @@ describe('text-integrity verification', () => {
 describe('executeBridgeShortcut integrity gate', () => {
   it('fails closed without waiting or submitting on payload_integrity_mismatch', async () => {
     const mismatch = verifyInsertedText('alpha privacy_mode beta', 'alpha beta privacy_mode');
-    const executeScript = vi.fn(async () => [
-      {
-        result: {
-          ok: false,
-          matched_via: 'css(textarea)',
-          method: 'paste',
-          verification: mismatch,
-          error: `payload_integrity_mismatch: method=paste expectedHash=${mismatch.expectedHash} actualHash=${mismatch.actualHash} firstDiffIndex=${mismatch.firstDiffIndex}`,
+    const calledFuncs: string[] = [];
+    const executeScript = vi.fn(async (opts: { func?: { name?: string } }) => {
+      const fnName = opts?.func?.name ?? 'unknown';
+      calledFuncs.push(fnName);
+      if (fnName === 'pageDomProbe') {
+        return [
+          {
+            result: {
+              url: 'https://gemini.google.com/app/t',
+              textLen: 10,
+              childCount: 1,
+              hash: 'h',
+              busyReasons: [],
+              strongBusyReasons: [],
+              ariaBusyReasons: [],
+              ariaBusyCount: 0,
+              sentinelCount: 0,
+              textMatched: false,
+              textGoneMatched: false,
+            },
+          },
+        ];
+      }
+      return [
+        {
+          result: {
+            ok: false,
+            matched_via: 'css(textarea)',
+            method: 'paste',
+            verification: mismatch,
+            error: `payload_integrity_mismatch: method=paste expectedHash=${mismatch.expectedHash} actualHash=${mismatch.actualHash} firstDiffIndex=${mismatch.firstDiffIndex}`,
+          },
         },
-      },
-    ]);
+      ];
+    });
     vi.stubGlobal('chrome', { scripting: { executeScript } });
 
     const skill = BUILTIN_BRIDGE_SKILLS[0];
@@ -58,8 +82,8 @@ describe('executeBridgeShortcut integrity gate', () => {
     expect(res.method).toBe('paste');
     expect(res.verification?.mode).toBe('mismatch');
     expect(res.error).toContain('payload_integrity_mismatch');
-    // Only the fill executeScript call ran; wait-idle probe and extraction never fired
-    expect(executeScript).toHaveBeenCalledTimes(1);
+    // Only pre-submit baseline probe and fill ran; post-fill wait-idle probe and extraction never fired
+    expect(calledFuncs).toEqual(['pageDomProbe', 'pageFillByLocatorAndSubmit']);
     vi.unstubAllGlobals();
   });
 });

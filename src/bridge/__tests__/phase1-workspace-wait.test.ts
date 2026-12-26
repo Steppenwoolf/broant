@@ -12,9 +12,7 @@ describe('BroAnt Phase 1: URL Compaction', () => {
 
   it('compacts massive Google Search URLs to origin + path + query length marker', () => {
     const huge =
-      'https://www.google.com/search?newwindow=1&q=' +
-      'a'.repeat(5200) +
-      '&mtid=Zvcma8KJOdqHxc8P-4WQ6A8#section-1';
+      'https://www.google.com/search?newwindow=1&q=' + 'a'.repeat(5200) + '&mtid=Zvcma8KJOdqHxc8P-4WQ6A8#section-1';
     const out = compactUrl(huge, 160);
     expect(out.startsWith('https://www.google.com/search?…[+')).toBe(true);
     expect(out).toContain('#…[+');
@@ -41,12 +39,66 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
   it('does NOT fire premature done during a 35s reasoning pause while Stop button is visible', async () => {
     let now = 0;
     const samples: DomProbeSample[] = [
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
-      { url: 'https://google.com', textLen: 120, childCount: 5, hash: 'aaa1', busyReasons: ['button:Stop'], sentinelCount: 0, textMatched: false, textGoneMatched: false },
+      {
+        url: 'https://google.com',
+        textLen: 120,
+        childCount: 5,
+        hash: 'aaa1',
+        busyReasons: ['button:Stop'],
+        sentinelCount: 0,
+        textMatched: false,
+        textGoneMatched: false,
+      },
+      {
+        url: 'https://google.com',
+        textLen: 120,
+        childCount: 5,
+        hash: 'aaa1',
+        busyReasons: ['button:Stop'],
+        sentinelCount: 0,
+        textMatched: false,
+        textGoneMatched: false,
+      },
+      {
+        url: 'https://google.com',
+        textLen: 120,
+        childCount: 5,
+        hash: 'aaa1',
+        busyReasons: ['button:Stop'],
+        sentinelCount: 0,
+        textMatched: false,
+        textGoneMatched: false,
+      },
+      {
+        url: 'https://google.com',
+        textLen: 120,
+        childCount: 5,
+        hash: 'aaa1',
+        busyReasons: ['button:Stop'],
+        sentinelCount: 0,
+        textMatched: false,
+        textGoneMatched: false,
+      },
+      {
+        url: 'https://google.com',
+        textLen: 120,
+        childCount: 5,
+        hash: 'aaa1',
+        busyReasons: ['button:Stop'],
+        sentinelCount: 0,
+        textMatched: false,
+        textGoneMatched: false,
+      },
+      {
+        url: 'https://google.com',
+        textLen: 120,
+        childCount: 5,
+        hash: 'aaa1',
+        busyReasons: ['button:Stop'],
+        sentinelCount: 0,
+        textMatched: false,
+        textGoneMatched: false,
+      },
     ];
     let idx = 0;
     const res = await runWaitIdle(
@@ -69,7 +121,13 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
     let tick = 0;
     const res = await runWaitIdle(
       1,
-      { mode: 'idle', until_text: 'BROANT_DISPATCH_END', poll_interval_ms: 7_000, stability_ms: 15_000, timeout_ms: 60_000 },
+      {
+        mode: 'idle',
+        until_text: 'BROANT_DISPATCH_END',
+        poll_interval_ms: 7_000,
+        stability_ms: 15_000,
+        timeout_ms: 60_000,
+      },
       async () => {
         tick++;
         return {
@@ -195,6 +253,123 @@ describe('BroAnt Phase 1: Pause-Safe 3-Gate waitIdle', () => {
     expect(res.status).toBe('no_change');
     expect(res.reason).toBe('no_mutation_or_busy_signal');
     expect(res.ever_saw_busy).toBe(false);
+  });
+
+  it('ignores pre-existing stale aria-busy count matching baseline while still honoring strong busy signals and new aria-busy', async () => {
+    let now = 0;
+    let tick = 0;
+    const res = await runWaitIdle(
+      1,
+      {
+        mode: 'idle',
+        until_text: 'BROANT_DISPATCH_END',
+        require_change: true,
+        baseline_aria_busy_count: 3,
+        poll_interval_ms: 5_000,
+        stability_ms: 10_000,
+        timeout_ms: 60_000,
+      },
+      async () => {
+        tick++;
+        if (tick === 1) {
+          // Generating: Stop button visible + 3 stale aria-busy divs
+          return {
+            url: 'https://gemini.google.com/app/test',
+            textLen: 1000,
+            childCount: 10,
+            hash: 't1',
+            busyReasons: ['button:Stop', 'div:aria-busy', 'div:aria-busy'],
+            strongBusyReasons: ['button:Stop'],
+            ariaBusyReasons: ['div:aria-busy', 'div:aria-busy', 'div:aria-busy'],
+            ariaBusyCount: 3,
+            sentinelCount: 0,
+            textMatched: false,
+            textGoneMatched: false,
+          };
+        }
+        if (tick === 2) {
+          // Stop button gone, but a 4th NEW aria-busy appeared (above baseline=3)
+          return {
+            url: 'https://gemini.google.com/app/test',
+            textLen: 1200,
+            childCount: 11,
+            hash: 't2',
+            busyReasons: ['div:aria-busy', 'div:aria-busy', 'div:aria-busy'],
+            strongBusyReasons: [],
+            ariaBusyReasons: ['div:aria-busy', 'div:aria-busy', 'div:aria-busy'],
+            ariaBusyCount: 4,
+            sentinelCount: 1,
+            textMatched: false,
+            textGoneMatched: false,
+          };
+        }
+        // Finished: only the 3 pre-existing stale aria-busy remain, no strong busy signal
+        return {
+          url: 'https://gemini.google.com/app/test',
+          textLen: 1400,
+          childCount: 12,
+          hash: 't3',
+          busyReasons: ['div:aria-busy', 'div:aria-busy', 'div:aria-busy'],
+          strongBusyReasons: [],
+          ariaBusyReasons: ['div:aria-busy', 'div:aria-busy', 'div:aria-busy'],
+          ariaBusyCount: 3,
+          sentinelCount: 1,
+          textMatched: false,
+          textGoneMatched: false,
+        };
+      },
+      undefined,
+      () => now,
+      async ms => {
+        now += ms;
+      },
+    );
+    expect(res.status).toBe('done');
+    expect(res.reason).toBe('sentinel_matched');
+    expect(res.ticks).toBe(3);
+    expect(res.busy_reasons).toEqual([]);
+  });
+
+  it('exits quiescent after stability_ms when only baseline stale aria-busy divs persist', async () => {
+    let now = 0;
+    let tick = 0;
+    const res = await runWaitIdle(
+      1,
+      {
+        mode: 'idle',
+        require_change: true,
+        baseline_aria_busy_count: 3,
+        poll_interval_ms: 5_000,
+        stability_ms: 10_000,
+        timeout_ms: 60_000,
+      },
+      async () => {
+        tick++;
+        return {
+          url: 'https://gemini.google.com/app/test',
+          textLen: tick === 1 ? 500 : 800,
+          childCount: tick === 1 ? 5 : 6,
+          hash: tick === 1 ? 'a' : 'b',
+          busyReasons: ['div:aria-busy', 'div:aria-busy', 'div:aria-busy'],
+          strongBusyReasons: [],
+          ariaBusyReasons: ['div:aria-busy', 'div:aria-busy', 'div:aria-busy'],
+          ariaBusyCount: 3,
+          sentinelCount: 0,
+          textMatched: false,
+          textGoneMatched: false,
+        };
+      },
+      undefined,
+      () => now,
+      async ms => {
+        now += ms;
+      },
+    );
+    expect(res.status).toBe('done');
+    expect(res.reason).toBe('quiescent');
+    expect(res.ticks).toBe(4);
+    expect(res.elapsed_ms).toBe(15_000);
+    expect(res.busy_reasons).toEqual([]);
   });
 });
 

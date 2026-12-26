@@ -22,6 +22,7 @@ export interface WaitIdleArgs {
   require_change?: boolean;
   timeout_ms?: number;
   require_not_busy?: boolean;
+  baseline_aria_busy_count?: number;
 }
 
 export interface DomProbeSample {
@@ -30,6 +31,9 @@ export interface DomProbeSample {
   childCount: number;
   hash: string;
   busyReasons: string[];
+  strongBusyReasons?: string[];
+  ariaBusyReasons?: string[];
+  ariaBusyCount?: number;
   sentinelCount: number;
   textMatched: boolean;
   textGoneMatched: boolean;
@@ -92,7 +96,30 @@ export function pageDomProbe(params: {
       return false;
     }
     const rect = htmlEl.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    if (rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    // Check ancestor visibility / inert / aria-hidden (opacity does not inherit in getComputedStyle)
+    let cur: Node | null = htmlEl;
+    while (cur) {
+      if (cur instanceof Element) {
+        if (cur.hasAttribute('inert') || cur.getAttribute('aria-hidden') === 'true') {
+          return false;
+        }
+        if (cur !== htmlEl) {
+          const ps = window.getComputedStyle(cur);
+          if (ps.display === 'none' || ps.visibility === 'hidden' || Number(ps.opacity) === 0) {
+            return false;
+          }
+        }
+        cur = cur.parentNode;
+      } else if (cur instanceof ShadowRoot) {
+        cur = cur.host;
+      } else {
+        break;
+      }
+    }
+    return true;
   };
 
   // Collect document + open shadow roots (only inspect elements that may host shadow DOM)
@@ -138,13 +165,17 @@ export function pageDomProbe(params: {
   }
   const hash = (h >>> 0).toString(16).padStart(8, '0');
 
-  // Gate A: Single native selector pass per root for busy elements and Stop/Cancel buttons
-  const busyReasons: string[] = [];
+  // Gate A: Single native selector pass per root for strong busy signals and aria-busy="true".
+  // Keep strong signals (Stop/Cancel button, progressbar, data-streaming) separate so stale
+  // ambient aria-busy="true" containers can never hide a real Stop button or stop counting.
+  const strongBusyReasons: string[] = [];
+  const ariaBusyReasons: string[] = [];
+  let ariaBusyCount = 0;
   const stopRe = /(?:^|[\s\-_:])(stop|cancel|abort|зупинити|скасувати|abbrechen)(?:$|[\s\-_:])/i;
   const busyQuery =
     '[aria-busy="true"], [role="progressbar"], [data-streaming="true"], [data-is-streaming="true"], button, [role="button"]';
 
-  outer: for (const r of roots) {
+  for (const r of roots) {
     const matched = r.querySelectorAll(busyQuery);
     for (let i = 0; i < matched.length; i++) {
       const el = matched[i];
@@ -152,29 +183,37 @@ export function pageDomProbe(params: {
       const isControl = tag === 'button' || el.getAttribute('role') === 'button';
 
       if (!isControl) {
-        if (isVisible(el)) {
-          const role = el.getAttribute('role') || el.getAttribute('aria-busy') || 'streaming';
-          busyReasons.push(`${tag}:${role}`);
-          if (busyReasons.length >= 3) break outer;
+        const role = el.getAttribute('role');
+        const isStreaming =
+          el.getAttribute('data-streaming') === 'true' || el.getAttribute('data-is-streaming') === 'true';
+        const isProgress = role === 'progressbar';
+        const isAriaBusy = el.getAttribute('aria-busy') === 'true';
+        if (!isVisible(el)) continue;
+
+        if (isProgress || isStreaming) {
+          if (strongBusyReasons.length < 3) {
+            strongBusyReasons.push(`${tag}:${isProgress ? 'progressbar' : 'streaming'}`);
+          }
+        } else if (isAriaBusy) {
+          ariaBusyCount++;
+          if (ariaBusyReasons.length < 3) {
+            ariaBusyReasons.push(`${tag}:aria-busy`);
+          }
         }
         continue;
       }
 
+      if (strongBusyReasons.length >= 3) continue;
       if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      const rawLabel = (
-        el.getAttribute('aria-label') ||
-        el.getAttribute('title') ||
-        el.textContent ||
-        ''
-      )
+      const rawLabel = (el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '')
         .replace(/\s+/g, ' ')
         .trim();
       if (rawLabel && rawLabel.length <= 48 && stopRe.test(rawLabel) && isVisible(el)) {
-        busyReasons.push(`button:${rawLabel.slice(0, 24)}`);
-        if (busyReasons.length >= 3) break outer;
+        strongBusyReasons.push(`button:${rawLabel.slice(0, 24)}`);
       }
     }
   }
+  const busyReasons = [...strongBusyReasons, ...ariaBusyReasons].slice(0, 3);
 
   let sentinelCount = 0;
   if (params.untilText) {
@@ -191,6 +230,9 @@ export function pageDomProbe(params: {
     childCount,
     hash,
     busyReasons,
+    strongBusyReasons,
+    ariaBusyReasons,
+    ariaBusyCount,
     sentinelCount,
     textMatched: Boolean(params.text && fullText.includes(params.text)),
     textGoneMatched: Boolean(params.textGone && !fullText.includes(params.textGone)),
@@ -210,6 +252,16 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+export function getActiveBusyReasons(sample: DomProbeSample, baselineAriaBusyCount?: number): string[] {
+  if (sample.strongBusyReasons === undefined || sample.ariaBusyCount === undefined) {
+    return sample.busyReasons;
+  }
+  const ariaActive =
+    baselineAriaBusyCount === undefined ? sample.ariaBusyCount > 0 : sample.ariaBusyCount > baselineAriaBusyCount;
+  if (!ariaActive) return sample.strongBusyReasons;
+  return [...sample.strongBusyReasons, ...(sample.ariaBusyReasons ?? [])].slice(0, 3);
 }
 
 export async function runWaitIdle(
@@ -236,16 +288,17 @@ export async function runWaitIdle(
   let changedSinceStart = false;
   let everSawBusy = false;
   let lastSample: DomProbeSample | null = null;
+  let lastActiveBusy: string[] = [];
 
   while (true) {
     if (signal?.aborted) {
       return {
-        status: lastSample?.busyReasons.length ? 'still_generating' : 'timeout',
+        status: lastActiveBusy.length ? 'still_generating' : 'timeout',
         reason: 'aborted',
         elapsed_ms: Math.max(0, nowFn() - start),
         ticks,
         text_len: lastSample?.textLen ?? 0,
-        busy_reasons: lastSample?.busyReasons ?? [],
+        busy_reasons: lastActiveBusy,
         changed_since_start: changedSinceStart,
         ever_saw_busy: everSawBusy,
       };
@@ -259,9 +312,11 @@ export async function runWaitIdle(
     });
     ticks++;
     lastSample = sample;
+    const activeBusy = getActiveBusyReasons(sample, args.baseline_aria_busy_count);
+    lastActiveBusy = activeBusy;
     const now = nowFn();
     const elapsed = Math.max(0, now - start);
-    const isBusy = opts.requireNotBusy && sample.busyReasons.length > 0;
+    const isBusy = opts.requireNotBusy && activeBusy.length > 0;
     if (isBusy) {
       everSawBusy = true;
     } else if (everSawBusy) {
@@ -297,7 +352,7 @@ export async function runWaitIdle(
         elapsed_ms: elapsed,
         ticks,
         text_len: sample.textLen,
-        busy_reasons: sample.busyReasons,
+        busy_reasons: activeBusy,
         changed_since_start: changedSinceStart,
         ever_saw_busy: everSawBusy,
       };
@@ -309,7 +364,7 @@ export async function runWaitIdle(
         elapsed_ms: elapsed,
         ticks,
         text_len: sample.textLen,
-        busy_reasons: sample.busyReasons,
+        busy_reasons: activeBusy,
         changed_since_start: changedSinceStart,
         ever_saw_busy: everSawBusy,
       };
@@ -321,16 +376,14 @@ export async function runWaitIdle(
         elapsed_ms: elapsed,
         ticks,
         text_len: sample.textLen,
-        busy_reasons: sample.busyReasons,
+        busy_reasons: activeBusy,
         changed_since_start: changedSinceStart,
         ever_saw_busy: everSawBusy,
       };
     }
 
     // Gate B: Positive sentinel fast-path exit (ignore occurrences already present in prompt)
-    const newSentinel = opts.requireChange
-      ? sample.sentinelCount > initialSentinelCount
-      : sample.sentinelCount > 0;
+    const newSentinel = opts.requireChange ? sample.sentinelCount > initialSentinelCount : sample.sentinelCount > 0;
     if (args.until_text && newSentinel && !isBusy) {
       return {
         status: 'done',
@@ -338,7 +391,7 @@ export async function runWaitIdle(
         elapsed_ms: elapsed,
         ticks,
         text_len: sample.textLen,
-        busy_reasons: sample.busyReasons,
+        busy_reasons: activeBusy,
         changed_since_start: changedSinceStart,
         ever_saw_busy: everSawBusy,
       };
@@ -379,12 +432,12 @@ export async function runWaitIdle(
 
     if (elapsed >= opts.timeoutMs) {
       return {
-        status: sample.busyReasons.length > 0 ? 'still_generating' : 'timeout',
-        reason: sample.busyReasons.length > 0 ? 'busy_at_deadline' : 'deadline_reached',
+        status: activeBusy.length > 0 ? 'still_generating' : 'timeout',
+        reason: activeBusy.length > 0 ? 'busy_at_deadline' : 'deadline_reached',
         elapsed_ms: elapsed,
         ticks,
         text_len: sample.textLen,
-        busy_reasons: sample.busyReasons,
+        busy_reasons: activeBusy,
         changed_since_start: changedSinceStart,
         ever_saw_busy: everSawBusy,
       };

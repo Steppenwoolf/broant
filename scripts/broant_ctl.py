@@ -309,7 +309,12 @@ def main():
                 "args": call_args,
             }
 
-        res = asyncio.run(send_command(_build_cmd(prepared_args), expect_terminal="tool_result", timeout=30.0))
+        ws_timeout = (
+            max(30.0, float(prepared_args.get("timeout_ms", 120_000)) / 1000.0 + 15.0)
+            if args.tool == "run_shortcut"
+            else 30.0
+        )
+        res = asyncio.run(send_command(_build_cmd(prepared_args), expect_terminal="tool_result", timeout=ws_timeout))
         err_blob = json.dumps(res.get("error", ""), ensure_ascii=False)
         if did_auto_attach and original_payload is not None and not res.get("ok", False) and "file_uploads_disabled" in err_blob:
             print(
@@ -319,7 +324,7 @@ def main():
             fallback_args = dict(prepared_args)
             fallback_args.pop("attachments", None)
             fallback_args["payload"] = original_payload
-            res = asyncio.run(send_command(_build_cmd(fallback_args), expect_terminal="tool_result", timeout=30.0))
+            res = asyncio.run(send_command(_build_cmd(fallback_args), expect_terminal="tool_result", timeout=ws_timeout))
         print(json.dumps(res, indent=2, ensure_ascii=False))
 
 if __name__ == "__main__":

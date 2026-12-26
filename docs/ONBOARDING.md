@@ -6,7 +6,7 @@ This playbook describes how to onboard a new local agent profile, IDE plugin, or
 
 ## 5-Step Onboarding Process
 
-### Step 1: Obtain the Bridge Auth Token
+### Step 1: Obtain the Bridge Auth Token & Optional File Upload Gate
 1. Open your browser with BroAnt installed (Opera GX / Google Chrome).
 2. Open **BroAnt Settings → Bridge & MCP** (or click on LED 1 on the Mini-Rail dock to verify the bridge is active).
 3. Copy the **Auth Token** or save it to:
@@ -14,6 +14,7 @@ This playbook describes how to onboard a new local agent profile, IDE plugin, or
    ~/.broant/bridge.token
    ```
    *(Ensure file permissions are restricted to the current user).*
+4. *(Optional, for large context `.md` shards)* Enable **Allow File Uploads** inside **Settings → `1. Bridge & MCP` → `Agent Bridge`** (`bridgeAllowFileUploads`, default `false`). Without it, `browser_upload` and `run_shortcut` `attachments` return `file_uploads_disabled` (CLI auto-attach falls back inline once; explicit `--attach` fails loudly).
 
 ---
 
@@ -66,7 +67,7 @@ Execute these three quick checks to verify the pipeline:
    - Execute tool: `browser_read({ tab_id, position: "top", ephemeral: true })`.
    - **Expected:** Content is returned; on the browser window, the inspection frame appears and vanishes immediately.
 3. **Relay Protocol Check:**
-   - Dispatch test packet:
+   - Dispatch test packet via MCP or CLI (`scripts/broant_ctl.py call run_shortcut --tab-id <id> --args-file <json> [--attach <shard.md>]`):
      ```yaml
      protocol: broant-relay/v1
      direction: local_to_architect
@@ -75,5 +76,6 @@ Execute these three quick checks to verify the pipeline:
      repo: "TestRepo"
      branch: "smoke-test"
      ```
+   - For large multi-file context, shard with `python scripts/pack_context.py pack --root <repo>` (or generate a symbol map with `map`) and attach up to 5 files (`<= 8 MiB` total).
    - Target an open Gemini / Claude / ChatGPT tab.
-   - **Expected:** The Architect replies in valid JSON closed by `<!-- BROANT_DISPATCH_END -->`, properly recognizing the task.
+   - **Expected:** `verification.ok: true` (fail-closed on `payload_integrity_mismatch`), optional `attachments_uploaded` + `attachment_method`, and the Architect replies in valid JSON closed by `<!-- BROANT_DISPATCH_END -->`.
