@@ -36,19 +36,21 @@ Unlike headless tools (Playwright/Puppeteer) that launch empty profiles and trig
   - `browser_observe`: Accessibility-tree DOM snapshot with interactive refs (pre-slice URL compaction; set `include_full_urls: true` to disable).
   - `browser_read`: Extract text content or articles with pagination offsets, `tab_id`, shadow-DOM-aware `selector`, and `tail_items` extraction.
   - `browser_screenshot`: Multimodal vision returning native MCP image content (`ref` crop, `full_page`, bounding box `labels`, `tab_id` supported).
-  - `browser_upload`: Attach local files to `<input type="file">` elements (opt-in via Settings → Agent Bridge → **Allow File Uploads**).
+  - `browser_upload`: Attach local files to `<input type="file">` elements via strictly one of `paths` or base64 `attachments` (max 5 files, 8 MiB decoded total, basename-only sanitization; opt-in via Settings → `1. Bridge & MCP` → **Allow File Uploads**, otherwise returns `file_uploads_disabled`).
   - `browser_list_tabs`: Query open tabs and active debugging sessions with compact URLs/titles and optional `workspace_only: true` filtering.
   - `browser_bind_workspace`: Explicitly bind a working tab into an isolated `WorkspaceLease` (`primaryTabId`, `memberTabIds`, `fingerprints`) without auto-hijacking unrelated user tabs.
-  - `browser_wait`: Extension-local, pause-safe 3-gate wait loop (`poll_interval_ms: 5000..15000`, default `7000`, `stability_ms: 15000`, `timeout_ms` up to `420000` ms) with zero-reflow probing and `require_change` / sentinel counting.
+  - `browser_wait`: Extension-local, pause-safe 3-gate wait loop (`poll_interval_ms: 5000..15000`, default `7000`, `stability_ms: 15000`, `timeout_ms` up to `420000` ms) with zero-reflow probing, ancestor visibility/`inert`/`aria-hidden` filtering, separate strong busy vs ambient `aria-busy="true"` baseline tracking, and `require_change` / sentinel counting.
   - `browser_list_shortcuts`: List declarative `SKILL.md` Shortcuts exposed to the bridge.
-  - `browser_run_shortcut`: Execute a declarative 1-call `fill → wait → extract` shortcut against a bound tab.
+  - `browser_run_shortcut`: Execute a declarative 1-call `[upload] → fill (atomic + FNV-1a verified) → wait → extract` shortcut against a bound tab.
   - `browser_close_session`: Detach CDP debugger cleanly.
   - `browser_run_agent_task`: Delegate complex, multi-step autonomous browsing tasks.
 - **Resource `browser://tabs`**: Instant list of open tabs and debugging sessions without burning LLM tool turns.
 
 ### 2. BroAnt v1.0.0: Workspace Isolation, Pause-Safe Wait & Shortcuts
 - **Explicit `WorkspaceLease`**: Bind the exact tab an agent owns via `browser_bind_workspace({ tab_id })` so you can freely browse in other tabs while the agent stays scoped to its workspace.
-- **Pause-Safe `browser_wait`**: Built for long-running web tasks and reasoning models that pause mid-output. Uses a zero-reflow `pageDomProbe` (`textContent` + `childElementCount` + tail-16KB FNV-1a hash), tracks `everSawBusy` and `initial_change_timeout_ms` (`45s`), and compares `sentinelCount > initialSentinelCount` to avoid self-matching tokens inside the sent prompt.
+- **Pause-Safe `browser_wait` & Ambient `aria-busy` Baseline**: Built for long-running web tasks and reasoning models that pause mid-output. Uses a zero-reflow `pageDomProbe` (`textContent` + `childElementCount` + tail-16KB FNV-1a hash), filters hidden/`inert`/`aria-hidden` ancestors, scans strong busy signals (`button:Stop/Cancel`, `progressbar`, `data-streaming`) independently from ambient `aria-busy="true"`, and compares against a pre-submit `baseline_aria_busy_count` in `run_shortcut` so permanent SPA wrappers cannot stall completion at the deadline. Tracks `everSawBusy`, `initial_change_timeout_ms` (`45s`), and `sentinelCount > initialSentinelCount` to avoid self-matching tokens inside the sent prompt.
+- **Atomic Integrity-Verified Text Dispatch & Large-Context Attachments**: `run_shortcut` inserts text atomically (`paste` → `execCommand_atomic` → `native_setter` → `textContent_atomic`) without synchronous `2000`-char chunking and verifies read-back via `src/bridge/text-integrity.ts` (FNV-1a hash, `strict` or `collapsed_newlines`), failing closed with `payload_integrity_mismatch` before submit. Optional `attachments` upload before fill (`file_input` → `composer_paste` → `composer_drop`, returning `attachments_uploaded` and `attachment_method`; gated by `bridgeAllowFileUploads`, fail-closed with `attachment_upload_failed`).
+- **Context Packer & CLI Helper (`scripts/`)**: `scripts/pack_context.py` (stdlib Python 3.11+, any repo via `--root`) creates `<= 280 KiB` `.md` shards (`pack`, with `<!-- EOF: part X/Y, ... -->` & `manifest.json`) and Python/TS/JS symbol maps (`map`). `scripts/broant_ctl.py call run_shortcut` adds `--attach` (repeatable, max 5) and `--auto-attach-bytes` (default `8192`, single inline retry on `file_uploads_disabled` only when auto-attached), with dynamic `ws_timeout`.
 - **URL & Title Compaction**: `compactUrl(url, 160)` and `compactTitle(title, 140)` run **before** `bottom` slicing in `observe` and `scoped-read`, dramatically cutting token overhead on pages with huge tracking/query URLs. Pass `include_full_urls: true` when raw URLs are needed.
 - **Declarative `SKILL.md` Shortcuts**: Extend YAML frontmatter in `SKILL.md` with `domains`, `locators` (`LocatorSpec[]`), and `waitPolicy`. Includes the reference [`skills/web-reasoning-relay/SKILL.md`](skills/web-reasoning-relay/SKILL.md) for `google.com`, `gemini.google.com`, `claude.ai`, `chatgpt.com`, and `chat.deepseek.com` (`.ds-markdown` + fallback extraction).
 - **Hardened Domain Policy Gate**: `assertTabAllowedForBridge` enforces `http:`/`https:`, user `allowedDomains`, and `shortcut.domains` (`SHORTCUT_DOMAIN_MISMATCH`) before script injection. Locators and matchers are validated (`isValidLocatorSpec`, `sanitizeWaitPolicy`, ReDoS-safe `compileSafeMatcher`).
@@ -57,6 +59,7 @@ Unlike headless tools (Playwright/Puppeteer) that launch empty profiles and trig
 - Run multiple IDE instances simultaneously (Cursor + Claude Code + Antigravity) with zero `EADDRINUSE` conflicts.
 - First process auto-elects as **Leader**; subsequent processes automatically connect as **Relays**.
 - Automatic leader re-election with random jitter if the active Leader terminates.
+- Emits explicit `{ type: 'error', ok: false, correlation_id, request_id }` frames to open relay WebSockets when `pendingRelay` requests time out (no silent hangs).
 
 ### 4. Real Browser Sessions — Zero Bans & No Captchas
 - Operates inside your existing Chrome window with all your active logins (Google, GitHub, trading portals, internal VPN intranets).
@@ -144,10 +147,14 @@ broant/
 │       │   ├── server.ts     # 14 MCP tools & browser://tabs resource
 │       │   └── url-compact.ts # URL/title compaction utilities
 │       └── package.json
+├── scripts/
+│   ├── broant_ctl.py         # CLI WebSocket helper (--attach, --auto-attach-bytes, dynamic ws_timeout)
+│   ├── pack_context.py       # Reusable <= 280 KiB .md shard packer & Python/TS/JS repo-map generator
+│   └── test_relay_tools.py   # Python unit tests for relay CLI & context packer
 ├── skills/
 │   └── web-reasoning-relay/  # Reference declarative SKILL.md shortcut
 ├── src/
-│   ├── bridge/               # Bridge client, dispatcher, wait-idle, scoped-read, shortcut-runner
+│   ├── bridge/               # Bridge client, dispatcher, wait-idle, text-integrity, scoped-read, shortcut-runner
 │   ├── browser-control/      # CDP controller, DOM pruning & perception
 │   ├── extension/            # Chrome MV3 background service worker
 │   ├── options/              # Settings & Agent Bridge configuration UI
