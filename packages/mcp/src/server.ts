@@ -3,12 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { BridgeHub, ExtensionDisconnectedError } from './bridge-hub.js';
 import { compactTitle, compactUrl, compactUrlsInText } from './url-compact.js';
-import type {
-  BridgeStatusResult,
-  BridgeTaskResult,
-  BridgeToolResult,
-  DirectToolName,
-} from './protocol.js';
+import type { BridgeStatusResult, BridgeTaskResult, BridgeToolResult, DirectToolName } from './protocol.js';
 
 function wrapUntrustedContent(data: unknown, label = 'browser_output'): string {
   const nonce = crypto.randomBytes(6).toString('hex');
@@ -75,7 +70,7 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
     onSuccess?: (res: BridgeToolResult) => void;
   }) {
     const requestId = crypto.randomUUID();
-    const resolvedSessionId = params.sessionId ?? (params.target ? undefined : hub.defaultSessionId ?? undefined);
+    const resolvedSessionId = params.sessionId ?? (params.target ? undefined : (hub.defaultSessionId ?? undefined));
 
     try {
       const res = await hub.sendCommand<BridgeToolResult>(
@@ -112,14 +107,13 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
         };
       }
 
-      const header = res.session_id
-        ? `session_id: ${res.session_id} | tab_id: ${res.tab_id ?? 'unknown'}\n\n`
-        : '';
+      const header = res.session_id ? `session_id: ${res.session_id} | tab_id: ${res.tab_id ?? 'unknown'}\n\n` : '';
 
       if (params.tool === 'screenshot' && res.data && typeof res.data === 'object') {
         const payload = (res.data as Record<string, unknown>).data as Record<string, unknown> | undefined;
         const base64 = (payload?.base64 ?? (res.data as Record<string, unknown>).base64) as string | undefined;
-        const mimeType = ((payload?.mimeType ?? (res.data as Record<string, unknown>).mimeType) as string | undefined) || 'image/png';
+        const mimeType =
+          ((payload?.mimeType ?? (res.data as Record<string, unknown>).mimeType) as string | undefined) || 'image/png';
         const width = payload?.width ?? 'auto';
         const height = payload?.height ?? 'auto';
 
@@ -169,11 +163,19 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
         .describe('Return only the current active tab immediately (~10ms) without querying all tabs'),
       query: z.string().optional().describe('Search keyword in tab title or URL'),
       domain: z.string().optional().describe('Filter tabs by hostname / domain (e.g. "gemini.google.com")'),
-      limit: z.number().int().min(1).max(100).default(20).describe('Max tabs to return (sorted by most recently accessed)'),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .default(20)
+        .describe('Max tabs to return (sorted by most recently accessed)'),
       workspace_only: z
         .boolean()
         .optional()
-        .describe('When a workspace lease is active, defaults to true to ignore unrelated user tabs. Set false to list all tabs.'),
+        .describe(
+          'When a workspace lease is active, defaults to true to ignore unrelated user tabs. Set false to list all tabs.',
+        ),
       include_full_urls: z
         .boolean()
         .default(false)
@@ -182,7 +184,8 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
     async ({ active_only, query, domain, limit, workspace_only, include_full_urls }) => {
       const requestId = crypto.randomUUID();
       const ws = hub.workspace;
-      const shouldFilterWs = workspace_only ?? Boolean(ws && ws.memberTabIds.size > 0 && !active_only && !query && !domain);
+      const shouldFilterWs =
+        workspace_only ?? Boolean(ws && ws.memberTabIds.size > 0 && !active_only && !query && !domain);
       const tabIds = shouldFilterWs && ws ? Array.from(ws.memberTabIds) : undefined;
       try {
         const res = await hub.sendCommand<BridgeStatusResult>(
@@ -294,7 +297,10 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
     'browser_navigate',
     'Navigate to an HTTP/HTTPS URL in a new or existing tab and return a sticky session_id.',
     {
-      url: z.string().url().refine(u => /^https?:\/\//i.test(u), 'Only http:// and https:// URLs are allowed'),
+      url: z
+        .string()
+        .url()
+        .refine(u => /^https?:\/\//i.test(u), 'Only http:// and https:// URLs are allowed'),
       session_id: z.string().optional().describe('Existing session_id to reuse'),
       target_mode: z.enum(['new_tab', 'active_tab', 'tab_id']).default('new_tab'),
       tab_id: z.number().int().optional().describe('Required only when target_mode is tab_id'),
@@ -323,7 +329,10 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
     {
       session_id: z.string().optional().describe('Session ID (defaults to last active session)'),
       tab_id: z.number().int().optional().describe('Attach to specific tab if no session_id is provided'),
-      pruning: z.enum(['compact', 'standard']).default('compact').describe('compact caps at ~14k chars; standard gives full outline'),
+      pruning: z
+        .enum(['compact', 'standard'])
+        .default('compact')
+        .describe('compact caps at ~14k chars; standard gives full outline'),
       include_full_urls: z.boolean().default(false).describe('Set true to keep uncompacted URLs (>160 chars)'),
     },
     async ({ session_id, tab_id, pruning, include_full_urls }) =>
@@ -399,13 +408,21 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
       tab_id: z.number().int().optional().describe('Target tab ID if no session_id is provided'),
       ref: z.string().optional().describe('Optional container/table ref to scope extraction'),
       selector: z.string().optional().describe('Optional CSS selector for shadow-DOM-aware scoped extraction'),
-      tail_items: z.number().int().min(0).max(50).optional().describe('When selector is set, return only the last N matched containers (e.g. 1)'),
+      tail_items: z
+        .number()
+        .int()
+        .min(0)
+        .max(50)
+        .optional()
+        .describe('When selector is set, return only the last N matched containers (e.g. 1)'),
       max_chars: z.number().int().min(500).max(100_000).default(20_000),
       offset: z.number().int().min(0).default(0).describe('Character offset to continue reading from'),
       position: z
         .enum(['top', 'viewport', 'bottom'])
         .default('top')
-        .describe('Reading cursor position: top (from start/offset), viewport (visible on screen), bottom (tail of chat/logs)'),
+        .describe(
+          'Reading cursor position: top (from start/offset), viewport (visible on screen), bottom (tail of chat/logs)',
+        ),
       find: z.string().optional().describe('Search query to locate text on page and read surrounding context window'),
       include_full_urls: z.boolean().default(false).describe('Set true to keep raw uncompacted URLs (>160 chars)'),
       ephemeral: z
@@ -413,7 +430,19 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
         .default(false)
         .describe('If true, releases the tab session immediately after reading (no border/lock retained)'),
     },
-    async ({ session_id, tab_id, ref, selector, tail_items, max_chars, offset, position, find, include_full_urls, ephemeral }) => {
+    async ({
+      session_id,
+      tab_id,
+      ref,
+      selector,
+      tail_items,
+      max_chars,
+      offset,
+      position,
+      find,
+      include_full_urls,
+      ephemeral,
+    }) => {
       const result = await invokeDirectTool({
         tool: 'text',
         args: { ref, selector, tail_items, maxChars: max_chars, offset, position, find, include_full_urls, ephemeral },
@@ -443,13 +472,43 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
       text: z.string().optional().describe('Wait until this text appears (mode="text")'),
       text_gone: z.string().optional().describe('Wait until this text disappears (mode="text_gone")'),
       url: z.string().optional().describe('Wait until URL contains this substring (mode="url")'),
-      until_text: z.string().optional().describe('Optional fast-path sentinel text (exits immediately once visible and not busy)'),
+      until_text: z
+        .string()
+        .optional()
+        .describe('Optional fast-path sentinel text (exits immediately once visible and not busy)'),
       scope_selector: z.string().optional().describe('Optional CSS selector to narrow busy/stability checks'),
-      poll_interval_ms: z.number().int().min(5_000).max(15_000).default(7_000).describe('Extension-local DOM poll interval (default 7000ms)'),
-      stability_ms: z.number().int().min(5_000).max(120_000).default(15_000).describe('Required unchanged DOM window before idle (default 15000ms)'),
-      min_initial_grace_ms: z.number().int().min(0).max(30_000).default(2_500).describe('Grace period before quiescence can trigger with no observed mutation'),
-      timeout_ms: z.number().int().min(5_000).max(420_000).default(120_000).describe('Max wait time (up to 420000ms / 7 min)'),
-      require_not_busy: z.boolean().default(true).describe('Require Gate A (no aria-busy/progressbar/Stop button) before completing'),
+      poll_interval_ms: z
+        .number()
+        .int()
+        .min(5_000)
+        .max(15_000)
+        .default(7_000)
+        .describe('Extension-local DOM poll interval (default 7000ms)'),
+      stability_ms: z
+        .number()
+        .int()
+        .min(5_000)
+        .max(120_000)
+        .default(15_000)
+        .describe('Required unchanged DOM window before idle (default 15000ms)'),
+      min_initial_grace_ms: z
+        .number()
+        .int()
+        .min(0)
+        .max(30_000)
+        .default(2_500)
+        .describe('Grace period before quiescence can trigger with no observed mutation'),
+      timeout_ms: z
+        .number()
+        .int()
+        .min(5_000)
+        .max(420_000)
+        .default(120_000)
+        .describe('Max wait time (up to 420000ms / 7 min)'),
+      require_not_busy: z
+        .boolean()
+        .default(true)
+        .describe('Require Gate A (no aria-busy/progressbar/Stop button) before completing'),
     },
     async ({
       session_id,
@@ -598,23 +657,104 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
   );
 
   // 10. Upload
+  const MAX_ATTACHMENT_COUNT = 5;
+  const MAX_TOTAL_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+  const MAX_ATTACHMENT_NAME_LEN = 180;
+  const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+  const sanitizeMcpAttachmentName = (raw: string): string => {
+    const clean = Array.from(raw)
+      .filter(ch => {
+        const code = ch.charCodeAt(0);
+        return code >= 0x20 && code !== 0x7f;
+      })
+      .join('');
+    const parts = clean.split(/[/\\]+/).filter(Boolean);
+    const base = (parts[parts.length - 1] ?? '').trim();
+    if (!base || base === '.' || base === '..') {
+      throw new Error(`Invalid attachment filename: "${raw}"`);
+    }
+    if (base.length > MAX_ATTACHMENT_NAME_LEN) {
+      throw new Error(`Attachment filename exceeds ${MAX_ATTACHMENT_NAME_LEN} chars`);
+    }
+    return base;
+  };
+
   server.tool(
     'browser_upload',
-    'Upload local files into a file input ref or a pending file chooser (requires Allow File Uploads in Bridge settings).',
+    'Upload local file paths or in-memory base64 attachments into a file input ref or pending file chooser (requires Allow File Uploads in Bridge settings).',
     {
       session_id: z.string().optional().describe('Session ID (defaults to last active session)'),
       tab_id: z.number().int().optional().describe('Target tab ID if no session_id is provided'),
       ref: z.string().optional().describe('Optional file input ref; omit to fill an open file chooser'),
-      paths: z.array(z.string().min(1)).min(1).max(20).describe('Absolute local file paths to upload'),
+      paths: z.array(z.string().min(1)).min(1).max(20).optional().describe('Absolute local file paths to upload'),
+      attachments: z
+        .array(
+          z.object({
+            name: z.string().min(1).max(255),
+            mimeType: z.string().max(255).default('application/octet-stream'),
+            base64: z.string().min(1),
+          }),
+        )
+        .min(1)
+        .max(MAX_ATTACHMENT_COUNT)
+        .optional()
+        .describe('In-memory base64 attachments (max 5 files, 8 MiB decoded total)'),
     },
-    async ({ session_id, tab_id, ref, paths }) =>
-      invokeDirectTool({
+    async ({ session_id, tab_id, ref, paths, attachments }) => {
+      const hasPaths = Array.isArray(paths) && paths.length > 0;
+      const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+      if (hasPaths === hasAttachments) {
+        return {
+          isError: true as const,
+          content: [{ type: 'text' as const, text: 'Provide exactly one of non-empty paths or attachments.' }],
+        };
+      }
+      let validatedAttachments: Array<{ name: string; mimeType: string; base64: string }> | undefined;
+      if (hasAttachments && attachments) {
+        if (attachments.length > MAX_ATTACHMENT_COUNT) {
+          return {
+            isError: true as const,
+            content: [{ type: 'text' as const, text: `Too many attachments (max ${MAX_ATTACHMENT_COUNT}).` }],
+          };
+        }
+        try {
+          let totalBytes = 0;
+          validatedAttachments = attachments.map(a => {
+            const name = sanitizeMcpAttachmentName(a.name);
+            const cleaned = a.base64.replace(/\s+/g, '');
+            if (!cleaned || cleaned.length % 4 !== 0 || !BASE64_RE.test(cleaned)) {
+              throw new Error(`Invalid base64 payload for attachment "${name}"`);
+            }
+            const pad = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+            totalBytes += (cleaned.length / 4) * 3 - pad;
+            if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+              throw new Error(`Total attachment size exceeds ${MAX_TOTAL_ATTACHMENT_BYTES} bytes (8 MiB).`);
+            }
+            return {
+              name,
+              mimeType: a.mimeType?.trim() || 'application/octet-stream',
+              base64: cleaned,
+            };
+          });
+        } catch (err) {
+          return {
+            isError: true as const,
+            content: [{ type: 'text' as const, text: err instanceof Error ? err.message : String(err) }],
+          };
+        }
+      }
+      const uploadArgs: Record<string, unknown> = ref ? { target: { ref } } : {};
+      if (hasPaths) uploadArgs.paths = paths;
+      if (validatedAttachments) uploadArgs.attachments = validatedAttachments;
+      return invokeDirectTool({
         tool: 'upload',
-        args: ref ? { target: { ref }, paths } : { paths },
+        args: uploadArgs,
         sessionId: session_id,
         target: !session_id && tab_id !== undefined ? { mode: 'tab_id', tab_id } : undefined,
         wrapOutput: true,
-      }),
+      });
+    },
   );
 
   // 11. List Shortcuts / Skills
@@ -703,7 +843,12 @@ export function createBroantMcpServer(hub: BridgeHub, port: number): McpServer {
         if (!res.ok) {
           return {
             isError: true as const,
-            content: [{ type: 'text' as const, text: `Shortcut "${shortcut_id}" failed: ${res.error?.message ?? 'Unknown error'}` }],
+            content: [
+              {
+                type: 'text' as const,
+                text: `Shortcut "${shortcut_id}" failed: ${res.error?.message ?? 'Unknown error'}`,
+              },
+            ],
           };
         }
         return {

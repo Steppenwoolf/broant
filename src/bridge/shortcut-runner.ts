@@ -8,6 +8,84 @@ import { listShortcuts } from '@src/store/shortcuts';
 import { chromeProbeDom, runWaitIdle } from './wait-idle';
 import type { WaitIdleResult } from './wait-idle';
 import { chromeScopedExtract } from './scoped-read';
+import type { TextVerificationResult } from './text-integrity';
+import type { BridgeAttachment } from './types';
+
+export const MAX_ATTACHMENT_COUNT = 5;
+export const MAX_TOTAL_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENT_NAME_LEN = 180;
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export function sanitizeAttachmentName(raw: string): string {
+  const withoutControls = Array.from(raw)
+    .filter(ch => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join('');
+  const parts = withoutControls.split(/[/\\]+/).filter(Boolean);
+  const base = (parts[parts.length - 1] ?? '').trim();
+  if (!base || base === '.' || base === '..') {
+    throw new Error(`Invalid attachment filename: "${raw}"`);
+  }
+  if (base.length > MAX_ATTACHMENT_NAME_LEN) {
+    throw new Error(`Attachment filename exceeds ${MAX_ATTACHMENT_NAME_LEN} chars: "${base.slice(0, 40)}..."`);
+  }
+  return base;
+}
+
+export function decodeBase64ByteLength(base64: string): number {
+  const cleaned = base64.replace(/\s+/g, '');
+  if (!cleaned || cleaned.length % 4 !== 0 || !BASE64_RE.test(cleaned)) {
+    throw new Error('Attachment base64 payload is empty or invalid');
+  }
+  const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+  return (cleaned.length / 4) * 3 - padding;
+}
+
+export function validateAttachments(
+  raw: unknown,
+): { ok: true; attachments: BridgeAttachment[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { ok: false, error: 'attachments must be a non-empty array' };
+  }
+  if (raw.length > MAX_ATTACHMENT_COUNT) {
+    return { ok: false, error: `Too many attachments: ${raw.length} (max ${MAX_ATTACHMENT_COUNT})` };
+  }
+  const out: BridgeAttachment[] = [];
+  let totalBytes = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i] as Record<string, unknown> | null | undefined;
+    if (!item || typeof item !== 'object') {
+      return { ok: false, error: `Attachment at index ${i} must be an object` };
+    }
+    if (typeof item.name !== 'string' || typeof item.base64 !== 'string') {
+      return { ok: false, error: `Attachment at index ${i} requires string name and base64 fields` };
+    }
+    let name: string;
+    let bytes: number;
+    try {
+      name = sanitizeAttachmentName(item.name);
+      bytes = decodeBase64ByteLength(item.base64);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    totalBytes += bytes;
+    if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      return {
+        ok: false,
+        error: `Total attachment size (${totalBytes} bytes) exceeds limit (${MAX_TOTAL_ATTACHMENT_BYTES} bytes)`,
+      };
+    }
+    out.push({
+      name,
+      mimeType:
+        typeof item.mimeType === 'string' && item.mimeType.trim() ? item.mimeType.trim() : 'application/octet-stream',
+      base64: item.base64.replace(/\s+/g, ''),
+    });
+  }
+  return { ok: true, attachments: out };
+}
 
 export const BUILTIN_BRIDGE_SKILLS: Shortcut[] = [
   {
@@ -55,7 +133,11 @@ export function domainMatches(domain: string | undefined, patterns: string[] | u
   if (!patterns || patterns.length === 0) return true;
   const host = domain.toLowerCase();
   return patterns.some(p => {
-    const clean = p.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
+    const clean = p
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .split('/')[0];
     return clean === '*' || host === clean || host.endsWith(`.${clean}`);
   });
 }
@@ -100,12 +182,19 @@ export async function findBridgeShortcut(shortcutId: string): Promise<Shortcut |
  * (role+name regex -> attribute match -> CSS selector) across open shadow roots,
  * fills the matched editable field, and submits via Enter.
  */
-export function pageFillByLocatorAndSubmit(params: {
+export async function pageFillByLocatorAndSubmit(params: {
   specs: LocatorSpec[];
   submitSpecs?: LocatorSpec[];
   payload: string;
   submit: boolean;
-}): { ok: boolean; matched_via?: string; submitted_via?: string; length_ok?: boolean; error?: string } {
+}): Promise<{
+  ok: boolean;
+  matched_via?: string;
+  method?: string;
+  submitted_via?: string;
+  verification?: TextVerificationResult;
+  error?: string;
+}> {
   const isVisible = (el: Element): boolean => {
     const htmlEl = el as HTMLElement;
     const style = window.getComputedStyle(htmlEl);
@@ -185,14 +274,15 @@ export function pageFillByLocatorAndSubmit(params: {
           return true;
         });
         if (matches.length > 0) {
-          return { el: matches[matches.length - 1], via: `semantic(role=${wantedRole ?? '*'},name=${spec.name ?? '*'})` };
+          return {
+            el: matches[matches.length - 1],
+            via: `semantic(role=${wantedRole ?? '*'},name=${spec.name ?? '*'})`,
+          };
         }
       }
       if (spec.attr && Object.keys(spec.attr).length > 0) {
         const entries = Object.entries(spec.attr);
-        const matches = elements.filter(
-          el => isVisible(el) && entries.every(([k, v]) => el.getAttribute(k) === v),
-        );
+        const matches = elements.filter(el => isVisible(el) && entries.every(([k, v]) => el.getAttribute(k) === v));
         if (matches.length > 0) {
           return { el: matches[matches.length - 1], via: `attr(${entries.map(([k, v]) => `${k}=${v}`).join(',')})` };
         }
@@ -224,26 +314,118 @@ export function pageFillByLocatorAndSubmit(params: {
   const htmlTarget = target as HTMLElement;
   htmlTarget.focus();
 
-  const readBackLen = (): number => {
-    if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
-      return target.value.length;
+  // Inline pure verification helpers (MV3 executeScript serializes only this function body)
+  const fnv1aHex = (text: string): string => {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
     }
-    return (htmlTarget.textContent ?? '').length;
+    return (h >>> 0).toString(16).padStart(8, '0');
   };
 
-  // Chunked insertion to avoid >6KB truncation in modern editors
-  const chunkSize = 2000;
-  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
-    const proto = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (setter) {
-      setter.call(target, params.payload);
-    } else {
-      target.value = params.payload;
+  const normalizeText = (text: string): string =>
+    text
+      .replace(/\r\n?/g, '\n')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\u200b/g, '')
+      .trim();
+
+  const verifyText = (expected: string, actual: string): TextVerificationResult => {
+    const normExpected = normalizeText(expected);
+    const normActual = normalizeText(actual);
+    const expectedHash = fnv1aHex(normExpected);
+    const actualHash = fnv1aHex(normActual);
+    if (normExpected === normActual) {
+      return {
+        ok: true,
+        mode: 'strict',
+        expectedLen: normExpected.length,
+        actualLen: normActual.length,
+        expectedHash,
+        actualHash,
+        firstDiffIndex: -1,
+      };
     }
-    target.dispatchEvent(new Event('input', { bubbles: true }));
-    target.dispatchEvent(new Event('change', { bubbles: true }));
-  } else {
+    if (normExpected.replace(/\n{2,}/g, '\n') === normActual.replace(/\n{2,}/g, '\n')) {
+      return {
+        ok: true,
+        mode: 'collapsed_newlines',
+        expectedLen: normExpected.length,
+        actualLen: normActual.length,
+        expectedHash,
+        actualHash,
+        firstDiffIndex: -1,
+      };
+    }
+    const minLen = Math.min(normExpected.length, normActual.length);
+    let diffIdx = normExpected.length === normActual.length ? -1 : minLen;
+    for (let i = 0; i < minLen; i++) {
+      if (normExpected.charCodeAt(i) !== normActual.charCodeAt(i)) {
+        diffIdx = i;
+        break;
+      }
+    }
+    return {
+      ok: false,
+      mode: 'mismatch',
+      expectedLen: normExpected.length,
+      actualLen: normActual.length,
+      expectedHash,
+      actualHash,
+      firstDiffIndex: diffIdx,
+    };
+  };
+
+  const readBack = (): string => {
+    if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+      return target.value;
+    }
+    return htmlTarget.innerText || htmlTarget.textContent || '';
+  };
+
+  const yieldMs = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+  const isTextInput = target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement;
+
+  const collapseToEnd = (): void => {
+    if (isTextInput) {
+      try {
+        const input = target as HTMLInputElement | HTMLTextAreaElement;
+        const len = input.value.length;
+        input.setSelectionRange(len, len);
+      } catch {
+        // Ignore non-selectable inputs
+      }
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(htmlTarget);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  };
+
+  const clearField = (): void => {
+    htmlTarget.focus();
+    if (isTextInput) {
+      try {
+        (target as HTMLInputElement | HTMLTextAreaElement).select();
+        document.execCommand?.('delete', false);
+      } catch {
+        // Fall through to direct clear
+      }
+      if ((target as HTMLInputElement | HTMLTextAreaElement).value.length > 0) {
+        const proto =
+          target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(target, '');
+        else (target as HTMLInputElement | HTMLTextAreaElement).value = '';
+      }
+      return;
+    }
     const sel = window.getSelection();
     if (sel) {
       const range = document.createRange();
@@ -251,45 +433,100 @@ export function pageFillByLocatorAndSubmit(params: {
       sel.removeAllRanges();
       sel.addRange(range);
     }
-    let insertedAll = true;
-    for (let i = 0; i < params.payload.length; i += chunkSize) {
-      let end = Math.min(i + chunkSize, params.payload.length);
-      if (end < params.payload.length) {
-        const code = params.payload.charCodeAt(end - 1);
-        if (code >= 0xd800 && code <= 0xdbff) end -= 1;
-      }
-      const chunk = params.payload.slice(i, end);
-      const ok = document.execCommand?.('insertText', false, chunk);
-      if (!ok) {
-        insertedAll = false;
-        break;
-      }
-      i = end - chunkSize;
+    document.execCommand?.('delete', false);
+    if ((htmlTarget.textContent ?? '').length > 0) {
+      htmlTarget.textContent = '';
     }
-    if (!insertedAll) {
-      htmlTarget.textContent = params.payload;
-      htmlTarget.dispatchEvent(
-        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: params.payload }),
-      );
+  };
+
+  let verified = false;
+  let usedMethod = 'none';
+  let lastVerification: TextVerificationResult = verifyText(params.payload, '');
+
+  // Strategy 1: atomic ClipboardEvent('paste') via DataTransfer('text/plain')
+  try {
+    clearField();
+    collapseToEnd();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', params.payload);
+    htmlTarget.dispatchEvent(
+      new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      }),
+    );
+    await yieldMs(20);
+    usedMethod = 'paste';
+    lastVerification = verifyText(params.payload, readBack());
+    verified = lastVerification.ok;
+  } catch {
+    // Fall through to execCommand_atomic
+  }
+
+  // Strategy 2: single-shot atomic execCommand('insertText') (no chunking)
+  if (!verified) {
+    try {
+      clearField();
+      collapseToEnd();
+      document.execCommand?.('insertText', false, params.payload);
+      await yieldMs(20);
+      usedMethod = 'execCommand_atomic';
+      lastVerification = verifyText(params.payload, readBack());
+      verified = lastVerification.ok;
+    } catch {
+      // Fall through to native_setter / textContent_atomic
     }
   }
 
-  const actualLen = readBackLen();
-  const minExpected = Math.floor(params.payload.length * 0.95);
-  const lengthOk = actualLen >= minExpected;
-  if (!lengthOk) {
+  // Strategy 3: native prototype value setter (input / textarea only)
+  if (!verified && isTextInput) {
+    try {
+      clearField();
+      const proto = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(target, params.payload);
+      else (target as HTMLInputElement | HTMLTextAreaElement).value = params.payload;
+      target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: null }));
+      target.dispatchEvent(new Event('change', { bubbles: true }));
+      await yieldMs(10);
+      usedMethod = 'native_setter';
+      lastVerification = verifyText(params.payload, readBack());
+      verified = lastVerification.ok;
+    } catch {
+      // Verification below will report failure
+    }
+  }
+
+  // Strategy 4: atomic textContent fallback (contenteditable last resort)
+  if (!verified && !isTextInput) {
+    clearField();
+    htmlTarget.textContent = params.payload;
+    htmlTarget.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: params.payload }));
+    await yieldMs(20);
+    usedMethod = 'textContent_atomic';
+    lastVerification = verifyText(params.payload, readBack());
+    verified = lastVerification.ok;
+  }
+
+  if (!verified) {
     return {
       ok: false,
       matched_via: found.via,
-      length_ok: false,
-      error: `Fill read-back truncated: got ${actualLen}/${params.payload.length} chars (<95%)`,
+      method: usedMethod,
+      verification: lastVerification,
+      error: `payload_integrity_mismatch: method=${usedMethod} expectedLen=${lastVerification.expectedLen} actualLen=${lastVerification.actualLen} expectedHash=${lastVerification.expectedHash} actualHash=${lastVerification.actualHash} firstDiffIndex=${lastVerification.firstDiffIndex}`,
     };
   }
 
   let submittedVia: string | undefined;
   if (params.submit) {
     const submitMatch = params.submitSpecs?.length ? findBySpecs(allDeep(document), params.submitSpecs) : null;
-    if (submitMatch && !(submitMatch.el as HTMLButtonElement).disabled && submitMatch.el.getAttribute('aria-disabled') !== 'true') {
+    if (
+      submitMatch &&
+      !(submitMatch.el as HTMLButtonElement).disabled &&
+      submitMatch.el.getAttribute('aria-disabled') !== 'true'
+    ) {
       (submitMatch.el as HTMLElement).click();
       submittedVia = `click:${submitMatch.via}`;
     } else {
@@ -319,11 +556,128 @@ export function pageFillByLocatorAndSubmit(params: {
     }
   }
 
-  return { ok: true, matched_via: found.via, submitted_via: submittedVia, length_ok: true };
+  return {
+    ok: true,
+    matched_via: found.via,
+    method: usedMethod,
+    submitted_via: submittedVia,
+    verification: lastVerification,
+  };
+}
+
+export async function pageAttachFiles(params: {
+  attachments: BridgeAttachment[];
+  selector?: string;
+  composerSpecs?: LocatorSpec[];
+}): Promise<{ ok: boolean; method?: string; count?: number; error?: string }> {
+  const collectRoots = (root: ParentNode): ParentNode[] => {
+    const roots: ParentNode[] = [root];
+    const visited = new Set<ParentNode>([root]);
+    const walk = (cur: ParentNode) => {
+      const nodes = cur.querySelectorAll('*');
+      for (let i = 0; i < nodes.length; i++) {
+        const sr = (nodes[i] as HTMLElement).shadowRoot;
+        if (sr && !visited.has(sr)) {
+          visited.add(sr);
+          roots.push(sr);
+          walk(sr);
+        }
+      }
+    };
+    walk(root);
+    return roots;
+  };
+
+  const dt = new DataTransfer();
+  for (const a of params.attachments) {
+    const bin = atob(a.base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    dt.items.add(new File([bytes], a.name, { type: a.mimeType || 'application/octet-stream' }));
+  }
+
+  const roots = collectRoots(document);
+  const query = params.selector?.trim() || 'input[type="file"]';
+  let fileInput: HTMLInputElement | null = null;
+  for (const r of roots) {
+    try {
+      const found = r.querySelector(query);
+      if (found instanceof HTMLInputElement && found.type === 'file') {
+        fileInput = found;
+        break;
+      }
+    } catch {
+      // Ignore invalid selector on branch
+    }
+  }
+
+  if (fileInput) {
+    try {
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise(resolve => setTimeout(resolve, 40));
+      if (fileInput.files && fileInput.files.length >= params.attachments.length) {
+        return { ok: true, method: 'file_input', count: fileInput.files.length };
+      }
+      return { ok: false, method: 'file_input', error: 'file_input_rejected_files' };
+    } catch (err) {
+      return { ok: false, method: 'file_input', error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  // Fallback: dispatch paste/drop DataTransfer onto resolved composer element
+  let target: Element | null = null;
+  for (const spec of params.composerSpecs ?? []) {
+    if (!spec.css) continue;
+    for (const r of roots) {
+      try {
+        const matches = r.querySelectorAll(spec.css);
+        if (matches.length > 0) {
+          target = matches[matches.length - 1];
+          break;
+        }
+      } catch {
+        // Ignore invalid selector
+      }
+    }
+    if (target) break;
+  }
+  if (!target) {
+    return { ok: false, error: 'no_file_input_found' };
+  }
+
+  try {
+    (target as HTMLElement).focus?.();
+    const pasteEvent = new ClipboardEvent('paste', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    });
+    const pasteAccepted = !target.dispatchEvent(pasteEvent);
+    if (pasteAccepted) {
+      return { ok: true, method: 'composer_paste', count: params.attachments.length };
+    }
+    const dropEvent = new DragEvent('drop', {
+      bubbles: true,
+      cancelable: true,
+      dataTransfer: dt,
+    });
+    const dropAccepted = !target.dispatchEvent(dropEvent);
+    if (dropAccepted) {
+      return { ok: true, method: 'composer_drop', count: params.attachments.length };
+    }
+  } catch {
+    // Fall through to no_file_input_found
+  }
+
+  return { ok: false, error: 'no_file_input_found' };
 }
 
 export interface RunBridgeShortcutArgs {
   payload?: string;
+  attachments?: BridgeAttachment[];
+  attachmentSelector?: string;
   sentinel?: string;
   timeout_ms?: number;
   poll_interval_ms?: number;
@@ -333,14 +687,41 @@ export interface RunBridgeShortcutArgs {
   include_full_urls?: boolean;
 }
 
+export interface ExecuteBridgeShortcutOptions {
+  uploadAttachments?: (
+    tabId: number,
+    attachments: BridgeAttachment[],
+    selector?: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  attachSettleMs?: number;
+}
+
 export interface RunBridgeShortcutResult {
   ok: boolean;
   shortcut_id: string;
   matched_via?: string;
+  method?: string;
+  attachments_uploaded?: string[];
+  verification?: TextVerificationResult;
   wait?: WaitIdleResult;
   output?: string;
   matched_containers?: number;
   error?: string;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export async function executeBridgeShortcut(
@@ -348,11 +729,52 @@ export async function executeBridgeShortcut(
   shortcut: Shortcut,
   args: RunBridgeShortcutArgs,
   signal?: AbortSignal,
+  opts?: ExecuteBridgeShortcutOptions,
 ): Promise<RunBridgeShortcutResult> {
   let matchedVia: string | undefined;
+  let fillMethod: string | undefined;
+  let verification: TextVerificationResult | undefined;
+  let attachmentsUploaded: string[] | undefined;
   const composerSpecs = shortcut.locators?.composer;
   const submitSpecs = shortcut.locators?.submit_btn;
   let didSubmit = false;
+
+  if (args.attachments && args.attachments.length > 0) {
+    try {
+      let uploadOut: { ok: boolean; error?: string } | undefined;
+      if (opts?.uploadAttachments) {
+        uploadOut = await opts.uploadAttachments(tabId, args.attachments, args.attachmentSelector);
+      } else {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: pageAttachFiles,
+          args: [
+            {
+              attachments: args.attachments,
+              selector: args.attachmentSelector,
+              composerSpecs,
+            },
+          ],
+        });
+        uploadOut = res?.[0]?.result as { ok: boolean; error?: string } | undefined;
+      }
+      if (!uploadOut?.ok) {
+        return {
+          ok: false,
+          shortcut_id: shortcut.name,
+          error: `attachment_upload_failed: ${uploadOut?.error ?? 'unknown upload error'}`,
+        };
+      }
+      attachmentsUploaded = args.attachments.map(a => a.name);
+      await abortableSleep(opts?.attachSettleMs ?? 400, signal);
+    } catch (err) {
+      return {
+        ok: false,
+        shortcut_id: shortcut.name,
+        error: `attachment_upload_failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
 
   if (typeof args.payload === 'string' && args.payload.length > 0 && composerSpecs?.length) {
     const fillRes = await chrome.scripting.executeScript({
@@ -360,15 +782,28 @@ export async function executeBridgeShortcut(
       func: pageFillByLocatorAndSubmit,
       args: [{ specs: composerSpecs, submitSpecs, payload: args.payload, submit: true }],
     });
-    const out = fillRes?.[0]?.result as { ok: boolean; matched_via?: string; error?: string } | undefined;
+    const out = fillRes?.[0]?.result as
+      | {
+          ok: boolean;
+          matched_via?: string;
+          method?: string;
+          verification?: TextVerificationResult;
+          error?: string;
+        }
+      | undefined;
     if (!out?.ok) {
       return {
         ok: false,
         shortcut_id: shortcut.name,
+        ...(out?.matched_via ? { matched_via: out.matched_via } : {}),
+        ...(out?.method ? { method: out.method } : {}),
+        ...(out?.verification ? { verification: out.verification } : {}),
         error: out?.error ?? 'Failed to fill composer locator',
       };
     }
     matchedVia = out.matched_via;
+    fillMethod = out.method;
+    verification = out.verification;
     didSubmit = true;
   }
 
@@ -402,7 +837,7 @@ export async function executeBridgeShortcut(
       position: 'bottom',
       include_full_urls: includeFullUrls,
     });
-    if (extracted.matched_count === 0) {
+    if (extracted.matched_count === 0 || !extracted.content.trim()) {
       extracted = await chromeScopedExtract(tabId, {
         selector: "main, [role='main'], body",
         tail_items: 1,
@@ -419,6 +854,9 @@ export async function executeBridgeShortcut(
     ok: true,
     shortcut_id: shortcut.name,
     ...(matchedVia ? { matched_via: matchedVia } : {}),
+    ...(fillMethod ? { method: fillMethod } : {}),
+    ...(attachmentsUploaded ? { attachments_uploaded: attachmentsUploaded } : {}),
+    ...(verification ? { verification } : {}),
     wait: waitRes,
     output,
     ...(matchedContainers !== undefined ? { matched_containers: matchedContainers } : {}),

@@ -360,6 +360,19 @@ export class BridgeHub extends EventEmitter {
       if (env.expect_terminal !== 'none') {
         const relayTimeoutMs = Math.min(450_000, Math.max(10_000, env.timeout_ms ?? 300_000));
         const timer = setTimeout(() => {
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              this.safeSend(ws, {
+                type: 'error',
+                ok: false,
+                correlation_id: env.correlation_id,
+                request_id: env.correlation_id,
+                error: 'Relay request timed out waiting for browser extension response.',
+              });
+            }
+          } catch {
+            // Ignore closed socket
+          }
           this.pendingRelay.delete(env.correlation_id);
         }, relayTimeoutMs);
         timer.unref();
@@ -474,11 +487,7 @@ export class BridgeHub extends EventEmitter {
 
   private routeExtensionMessage(msg: ExtensionInboundMessage): void {
     const correlationId =
-      'request_id' in msg && msg.request_id
-        ? msg.request_id
-        : 'task_id' in msg && msg.task_id
-          ? msg.task_id
-          : null;
+      'request_id' in msg && msg.request_id ? msg.request_id : 'task_id' in msg && msg.task_id ? msg.task_id : null;
 
     if (!correlationId) return;
 

@@ -23,6 +23,18 @@ export interface SessionTabBinding {
   lastUsedAt: number;
 }
 
+export const FILE_UPLOADS_DISABLED_ERROR =
+  "file_uploads_disabled: Enable 'Allow file uploads' in BroAnt Options -> Bridge.";
+
+export async function isBridgeFileUploadAllowed(): Promise<boolean> {
+  try {
+    const settings = await settingsStorage.get();
+    return Boolean(settings.bridgeAllowFileUploads);
+  } catch {
+    return false;
+  }
+}
+
 export class BridgeToolSessionManager {
   private sessions = new Map<string, ManagedToolSession>();
   private tabToSession = new Map<number, string>();
@@ -57,16 +69,7 @@ export class BridgeToolSessionManager {
   }
 
   private async resolveCapabilities(): Promise<Capability[]> {
-    const caps: Capability[] = [];
-    try {
-      const settings = await settingsStorage.get();
-      if (settings.bridgeAllowFileUploads) {
-        caps.push('files');
-      }
-    } catch {
-      // Ignore storage errors in isolated unit test environments
-    }
-    return caps;
+    return (await isBridgeFileUploadAllowed()) ? ['files'] : [];
   }
 
   private async resolveUrlPolicy(): Promise<UrlPolicy> {
@@ -81,10 +84,7 @@ export class BridgeToolSessionManager {
     }
   }
 
-  async acquire(
-    sessionId: string | undefined,
-    resolveTabId: () => Promise<number>,
-  ): Promise<ManagedToolSession> {
+  async acquire(sessionId: string | undefined, resolveTabId: () => Promise<number>): Promise<ManagedToolSession> {
     const [capabilities, urlPolicy] = await Promise.all([this.resolveCapabilities(), this.resolveUrlPolicy()]);
 
     if (sessionId && this.sessions.has(sessionId)) {
@@ -169,9 +169,11 @@ export class BridgeToolSessionManager {
     });
 
     if (typeof chrome !== 'undefined' && typeof chrome.scripting?.executeScript === 'function') {
-      void import('@src/extension/border').then(({ injectBorder }) => {
-        void injectBorder(tabId, 'on').catch(() => undefined);
-      }).catch(() => undefined);
+      void import('@src/extension/border')
+        .then(({ injectBorder }) => {
+          void injectBorder(tabId, 'on').catch(() => undefined);
+        })
+        .catch(() => undefined);
     }
 
     return managed;
@@ -258,9 +260,11 @@ export class BridgeToolSessionManager {
 
     if (typeof chrome !== 'undefined' && typeof chrome.scripting?.executeScript === 'function') {
       const borderState = preserveBinding ? 'pinned-idle' : 'off';
-      void import('@src/extension/border').then(({ injectBorder }) => {
-        void injectBorder(entry.tabId, borderState).catch(() => undefined);
-      }).catch(() => undefined);
+      void import('@src/extension/border')
+        .then(({ injectBorder }) => {
+          void injectBorder(entry.tabId, borderState).catch(() => undefined);
+        })
+        .catch(() => undefined);
     }
 
     try {
@@ -283,9 +287,11 @@ export class BridgeToolSessionManager {
       if (now - binding.lastUsedAt > this.bindingTtlMs) {
         this.sessionTabBindings.delete(sid);
         if (typeof chrome !== 'undefined' && typeof chrome.scripting?.executeScript === 'function') {
-          void import('@src/extension/border').then(({ injectBorder }) => {
-            void injectBorder(binding.tabId, 'off').catch(() => undefined);
-          }).catch(() => undefined);
+          void import('@src/extension/border')
+            .then(({ injectBorder }) => {
+              void injectBorder(binding.tabId, 'off').catch(() => undefined);
+            })
+            .catch(() => undefined);
         }
       }
     }

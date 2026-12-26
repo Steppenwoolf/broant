@@ -170,6 +170,7 @@ export interface ProbeApi {
   selectOption(el: Element, values: string[]): OptionResult;
   selectedOptions(el: Element): SelectedOption[];
   selectContents(el: Element): boolean;
+  collapseToEnd(el: Element): boolean;
   watchBlock(el: Element): string;
   blockMutations(): number;
   hasText(text: string): boolean;
@@ -824,6 +825,29 @@ export function probeMain(): void {
       if (!selection) return false;
       const range = document.createRange();
       range.selectNodeContents(el);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return true;
+    },
+
+    /** Collapses selection/caret to the end of a focused field or contenteditable editor. */
+    collapseToEnd(el: Element) {
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        try {
+          const input = el as HTMLInputElement | HTMLTextAreaElement;
+          const len = input.value.length;
+          input.setSelectionRange(len, len);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      const selection = (el.getRootNode() as Document).getSelection?.() ?? document.getSelection();
+      if (!selection) return false;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
       selection.removeAllRanges();
       selection.addRange(range);
       return true;

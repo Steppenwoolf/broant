@@ -65,8 +65,8 @@ function receiptOf(
   };
 }
 
-const LARGE_INSERT_THRESHOLD = 2500;
-const INSERT_CHUNK_SIZE = 2000;
+const LARGE_INSERT_THRESHOLD = 16000;
+const INSERT_CHUNK_SIZE = 8000;
 const INSERT_CHUNK_DELAY_MS = 25;
 
 /** Split text into chunks without cutting a UTF-16 surrogate pair in half. */
@@ -338,6 +338,9 @@ async function setText(
           } else if (value.length > LARGE_INSERT_THRESHOLD) {
             const chunks = splitTextChunks(value, INSERT_CHUNK_SIZE);
             for (let idx = 0; idx < chunks.length; idx++) {
+              if (idx > 0) {
+                await probe.call(target.frame, target.objectId, 'collapseToEnd');
+              }
               await cdp.send(undefined, 'Input.insertText', { text: chunks[idx] });
               if (idx < chunks.length - 1) {
                 await new Promise(resolve => setTimeout(resolve, INSERT_CHUNK_DELAY_MS));

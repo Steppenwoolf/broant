@@ -1,11 +1,17 @@
 import type { BridgeClient } from './client';
 import type { BridgeInboundMessage, CallToolRequest, CloseToolSessionRequest } from './types';
-import { BridgeToolSessionManager } from './tool-sessions';
+import { BridgeToolSessionManager, FILE_UPLOADS_DISABLED_ERROR, isBridgeFileUploadAllowed } from './tool-sessions';
 import { compactUrl } from './url-compact';
 import { chromeProbeDom, runWaitIdle } from './wait-idle';
 import type { WaitIdleArgs } from './wait-idle';
 import { chromeScopedExtract } from './scoped-read';
-import { executeBridgeShortcut, domainMatches, findBridgeShortcut, listBridgeShortcuts } from './shortcut-runner';
+import {
+  executeBridgeShortcut,
+  domainMatches,
+  findBridgeShortcut,
+  listBridgeShortcuts,
+  validateAttachments,
+} from './shortcut-runner';
 import type { RunBridgeShortcutArgs } from './shortcut-runner';
 import type { RunManager, PanelConnection } from '@src/extension/run-manager';
 import type { PanelEvent } from '@src/ui/protocol';
@@ -136,7 +142,10 @@ export class BridgeDispatcher {
   private activeTasks: Map<string, { tabId: number; cancel: () => void }> = new Map();
   private toolSessions = new BridgeToolSessionManager();
 
-  constructor(private client: BridgeClient, private runManager: RunManager) {
+  constructor(
+    private client: BridgeClient,
+    private runManager: RunManager,
+  ) {
     this.client.onMessage(msg => void this.dispatch(msg));
     if (typeof this.client.onDisconnect === 'function') {
       this.client.onDisconnect(() => {
@@ -271,12 +280,44 @@ export class BridgeDispatcher {
               : undefined,
         );
         await this.assertTabAllowedForBridge(targetTabId, shortcut.domains);
-        const res = await executeBridgeShortcut(
-          targetTabId,
-          shortcut,
-          (msg.args ?? {}) as RunBridgeShortcutArgs,
-          abortController.signal,
-        );
+        const shortcutArgs = { ...(msg.args ?? {}) } as RunBridgeShortcutArgs;
+        if (shortcutArgs.attachments !== undefined) {
+          const validated = validateAttachments(shortcutArgs.attachments);
+          if (!validated.ok) {
+            clearTimeout(timer);
+            this.client.send({
+              type: 'tool_result',
+              request_id: msg.request_id,
+              session_id: msg.session_id ?? '',
+              tab_id: targetTabId,
+              ok: false,
+              error: {
+                code: 'INVALID_ATTACHMENT',
+                message: validated.error,
+              },
+              duration_ms: Date.now() - startTime,
+            });
+            return;
+          }
+          if (!(await isBridgeFileUploadAllowed())) {
+            clearTimeout(timer);
+            this.client.send({
+              type: 'tool_result',
+              request_id: msg.request_id,
+              session_id: msg.session_id ?? '',
+              tab_id: targetTabId,
+              ok: false,
+              error: {
+                code: 'file_uploads_disabled',
+                message: FILE_UPLOADS_DISABLED_ERROR,
+              },
+              duration_ms: Date.now() - startTime,
+            });
+            return;
+          }
+          shortcutArgs.attachments = validated.attachments;
+        }
+        const res = await executeBridgeShortcut(targetTabId, shortcut, shortcutArgs, abortController.signal);
         clearTimeout(timer);
         this.client.send({
           type: 'tool_result',
@@ -424,7 +465,11 @@ export class BridgeDispatcher {
       }
 
       const { tool: resolvedTool, args: resolvedArgs } = resolveToolAndArgs(msg.tool, msg.args);
-      if (resolvedTool === 'navigate' && typeof resolvedArgs.url === 'string' && !isUrlAllowed(resolvedArgs.url, allowedDomains)) {
+      if (
+        resolvedTool === 'navigate' &&
+        typeof resolvedArgs.url === 'string' &&
+        !isUrlAllowed(resolvedArgs.url, allowedDomains)
+      ) {
         throw Object.assign(new Error(`Navigation to "${resolvedArgs.url}" is blocked by Agent Bridge domain policy`), {
           code: 'URL_NOT_ALLOWED',
         });
@@ -439,16 +484,13 @@ export class BridgeDispatcher {
           resolvedArgs.stability_ms !== undefined ||
           resolvedArgs.scope_selector !== undefined)
       ) {
-        const targetTabId = await this.resolveTargetTab(msg.target ?? (msg.session_id ? { tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId } : undefined));
+        const targetTabId = await this.resolveTargetTab(
+          msg.target ?? (msg.session_id ? { tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId } : undefined),
+        );
         currentTabId = targetTabId;
         await this.assertTabAllowedForBridge(targetTabId);
         const waitArgs = resolvedArgs as WaitIdleArgs;
-        const waitResult = await runWaitIdle(
-          targetTabId,
-          waitArgs,
-          chromeProbeDom,
-          abortController.signal,
-        );
+        const waitResult = await runWaitIdle(targetTabId, waitArgs, chromeProbeDom, abortController.signal);
         clearTimeout(timer);
         this.client.send({
           type: 'tool_result',
@@ -464,7 +506,9 @@ export class BridgeDispatcher {
 
       // Fast path: universal scoped DOM read (selector + tail_items, shadow-DOM aware)
       if (resolvedTool === 'read' && typeof resolvedArgs.selector === 'string' && resolvedArgs.selector.trim()) {
-        const targetTabId = await this.resolveTargetTab(msg.target ?? (msg.session_id ? { tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId } : undefined));
+        const targetTabId = await this.resolveTargetTab(
+          msg.target ?? (msg.session_id ? { tab_id: this.toolSessions.getBinding(msg.session_id)?.tabId } : undefined),
+        );
         currentTabId = targetTabId;
         await this.assertTabAllowedForBridge(targetTabId);
         const includeFullUrls = Boolean(resolvedArgs.include_full_urls);
@@ -495,9 +539,24 @@ export class BridgeDispatcher {
       delete resolvedArgs.selector;
       delete resolvedArgs.tail_items;
 
-      const managed = await this.toolSessions.acquire(msg.session_id, () =>
-        this.resolveTargetTab(msg.target),
-      );
+      if (resolvedTool === 'upload' && !(await isBridgeFileUploadAllowed())) {
+        clearTimeout(timer);
+        this.client.send({
+          type: 'tool_result',
+          request_id: msg.request_id,
+          session_id: msg.session_id ?? '',
+          tab_id: msg.target?.tab_id ?? -1,
+          ok: false,
+          error: {
+            code: 'file_uploads_disabled',
+            message: FILE_UPLOADS_DISABLED_ERROR,
+          },
+          duration_ms: Date.now() - startTime,
+        });
+        return;
+      }
+
+      const managed = await this.toolSessions.acquire(msg.session_id, () => this.resolveTargetTab(msg.target));
       currentSessionId = managed.sessionId;
       currentTabId = managed.tabId;
 
@@ -548,7 +607,7 @@ export class BridgeDispatcher {
         tab_id: currentTabId,
         ok: false,
         error: {
-          code: isTimeout ? 'TIMEOUT' : errorObj.code ?? 'TOOL_EXECUTION_ERROR',
+          code: isTimeout ? 'TIMEOUT' : (errorObj.code ?? 'TOOL_EXECUTION_ERROR'),
           message: err instanceof Error ? err.message : String(err),
           retryable: isTimeout ? true : Boolean(errorObj.retryable),
         },
@@ -680,7 +739,9 @@ export class BridgeDispatcher {
     this.runManager.connections.add(connection);
     const stopUnderlyingRun = () => {
       if (connection.conversationId) {
-        void this.runManager.handle(connection, { type: 'stop', conversationId: connection.conversationId }).catch(() => undefined);
+        void this.runManager
+          .handle(connection, { type: 'stop', conversationId: connection.conversationId })
+          .catch(() => undefined);
       }
     };
     this.activeTasks.set(task_id, {

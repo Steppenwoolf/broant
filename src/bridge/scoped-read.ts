@@ -54,7 +54,11 @@ export function pageScopedExtractRaw(params: {
   for (const r of collectRoots(document)) {
     try {
       const found = r.querySelectorAll(params.selector);
-      for (let i = 0; i < found.length; i++) allMatches.push(found[i]);
+      for (let i = 0; i < found.length; i++) {
+        if ((found[i].textContent ?? '').trim().length > 0) {
+          allMatches.push(found[i]);
+        }
+      }
     } catch {
       // Ignore invalid selector on a branch
     }

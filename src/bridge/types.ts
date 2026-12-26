@@ -17,17 +17,13 @@ export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
 export type ApprovalPolicy = 'deny' | 'forward_to_bridge' | 'auto_safe';
 
 export type DirectToolName =
-  | 'observe'
-  | 'act'
-  | 'fill'
-  | 'navigate'
-  | 'text'
-  | 'wait'
-  | 'tabs'
-  | 'upload'
-  | 'dialog'
-  | 'ask'
-  | 'screenshot';
+  'observe' | 'act' | 'fill' | 'navigate' | 'text' | 'wait' | 'tabs' | 'upload' | 'dialog' | 'ask' | 'screenshot';
+
+export interface BridgeAttachment {
+  name: string;
+  mimeType: string;
+  base64: string;
+}
 
 export interface CallToolRequest {
   type: 'call_tool';
@@ -125,7 +121,11 @@ export type BridgeInboundMessage =
       shortcut_id: string;
       tab_id?: number;
       session_id?: string;
-      args?: Record<string, unknown>;
+      args?: {
+        attachments?: BridgeAttachment[];
+        attachmentSelector?: string;
+        [key: string]: unknown;
+      };
       timeout_ms?: number;
     }
   | CallToolRequest
